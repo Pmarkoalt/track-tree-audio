@@ -60,7 +60,7 @@ redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[5])
 return 1
 """
 _MAX_STATE_BYTES = 256 * 1024
-_IMMUTABLE = ("identityHash", "terminalBodyBase64", "terminalSha256")
+_IMMUTABLE = ("identityHash", "terminalBodyBase64", "terminalSha256", "callback")
 
 
 def _encode(value: dict) -> str:

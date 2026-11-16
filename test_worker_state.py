@@ -111,3 +111,16 @@ def test_invalid_terminal_integrity_fails_before_redis_write():
                 changes={"terminalBodyBase64": base64.b64encode(b"{}").decode(),
                          "terminalSha256": "0" * 64}, retention_seconds=60)
     db.eval.assert_not_called()
+
+
+def test_callback_snapshot_cannot_replace_another_persisted_payload():
+    db = MagicMock()
+    db.eval.return_value = 1
+    db.get.return_value = json.dumps({"status": "callback_pending", "callback": {"status": "failed"}})
+    with patch("src.state.client", return_value=db):
+        with pytest.raises(state.StateConflict):
+            state.worker_store("split").transition(
+                "job", expected_statuses={"callback_pending"},
+                changes={"status": "completed", "callback": {"status": "completed"}},
+                retention_seconds=60)
+    db.eval.assert_not_called()

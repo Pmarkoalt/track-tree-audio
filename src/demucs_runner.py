@@ -301,39 +301,78 @@ def process_audio_split(self, job_id: str):
 
 @celery_app.task(bind=True, name="audio.callback", max_retries=12)
 def deliver_callback(self, job_id: str):
-    current = state.load(job_id)
+    store = state.worker_store("split")
+    current = store.load(job_id)
     if not current or current.get("status") != "callback_pending":
         return
-    payload = current["callback"]
-    request = SplitRequest.model_validate(current["request"])
-    if not is_webhook_url_allowed(request.callbackUrl):
-        raise ValueError("Callback destination is not approved")
-    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    try:
-        response = requests.post(
-            request.callbackUrl,
-            data=raw,
-            headers=get_webhook_headers(raw),
-            timeout=60,
-            allow_redirects=False,
+    lease_key = store.lease_key(job_id, "callback")
+    lease = state.client().lock(lease_key, timeout=90, blocking=False, thread_local=False)
+    if not lease.acquire(blocking=False):
+        return
+
+    def transition(**changes):
+        # Bind the response/counter write to the payload this delivery observed.
+        changes["callback"] = payload
+        return store.transition(
+            job_id,
+            expected_statuses={"callback_pending"},
+            changes=changes,
+            lease_key=lease_key,
+            lease_token=lease.local.token,
+            retention_seconds=settings.audio_job_retention_seconds,
         )
-        if response.status_code in (404, 409):
-            state.patch(job_id, status="canceled", stage="canceled")
+
+    try:
+        current = store.load(job_id)
+        if current.get("status") != "callback_pending":
             return
-        response.raise_for_status()
-        if response.status_code != 200:
-            raise RuntimeError("Unexpected callback response")
-    except Exception as error:
-        attempts = int(current.get("callbackAttempts", 0)) + 1
-        state.patch(job_id, callbackAttempts=attempts)
+        payload = current["callback"]
+        attempts = int(current.get("callbackAttempts", 0))
         if attempts >= 12:
-            state.patch(job_id, status="failed", stage="callback_failed")
+            transition(status="failed", stage="callback_failed")
             return
-        raise self.retry(
-            exc=RuntimeError("Callback delivery failed"),
-            countdown=min(300, 2 ** min(attempts, 8)),
-        ) from error
-    state.patch(job_id, status=payload["status"], stage="done")
+        request = SplitRequest.model_validate(current["request"])
+        if not is_webhook_url_allowed(request.callbackUrl):
+            raise ValueError("Callback destination is not approved")
+        raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        attempts += 1
+        # Reserve before HTTP: an interrupted send still consumes this attempt.
+        # The same token fences responses after expiry or a successor's delivery.
+        transition(callbackAttempts=attempts)
+        try:
+            response = requests.post(
+                request.callbackUrl,
+                data=raw,
+                headers=get_webhook_headers(raw),
+                timeout=60,
+                allow_redirects=False,
+            )
+            if response.status_code in (404, 409):
+                transition(status="canceled", stage="canceled")
+                return
+            response.raise_for_status()
+            if response.status_code != 200:
+                raise RuntimeError("Unexpected callback response")
+        except state.StateConflict:
+            return
+        except Exception as error:
+            if attempts >= 12:
+                transition(status="failed", stage="callback_failed")
+                return
+            # Verify ownership and phase before scheduling any delivery retry.
+            transition()
+            raise self.retry(
+                exc=RuntimeError("Callback delivery failed"),
+                countdown=min(300, 2 ** min(attempts, 8)),
+            ) from error
+        transition(status=payload["status"], stage="done")
+    except state.StateConflict:
+        return
+    finally:
+        try:
+            lease.release()
+        except Exception:
+            pass
 
 
 @celery_app.task(name="audio.recover")

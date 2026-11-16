@@ -161,6 +161,7 @@ def test_health_is_lightweight_and_signed_enqueue_checks_raw_bytes():
 
 
 def test_callback_delivery_retries_persisted_payload_without_inference():
+    from unittest.mock import MagicMock
     from src.demucs_runner import deliver_callback
 
     fixture = json.loads(FIXTURE.read_text())
@@ -173,16 +174,17 @@ def test_callback_delivery_retries_persisted_payload_without_inference():
         "callbackAttempts": 0,
     }
 
-    def update(job_id, **values):
-        current.update(values)
+    def update(job_id, *, changes, **_):
+        current.update(changes)
         return current
 
     response = type(
         "Response", (), {"status_code": 200, "raise_for_status": lambda self: None}
     )()
     with (
-        patch("src.demucs_runner.state.load", return_value=current),
-        patch("src.demucs_runner.state.patch", side_effect=update),
+        patch("src.demucs_runner.state.WorkerStateStore.load", return_value=current),
+        patch("src.demucs_runner.state.WorkerStateStore.transition", side_effect=update),
+        patch("src.demucs_runner.state.client", return_value=MagicMock()),
         patch.object(settings, "api_webhook_url_allowlist", [request["callbackUrl"]]),
         patch("src.demucs_runner.requests.post", side_effect=RuntimeError("offline")),
         patch.object(
@@ -197,8 +199,9 @@ def test_callback_delivery_retries_persisted_payload_without_inference():
             current["status"] == "callback_pending" and current["callbackAttempts"] == 1
         )
     with (
-        patch("src.demucs_runner.state.load", return_value=current),
-        patch("src.demucs_runner.state.patch", side_effect=update),
+        patch("src.demucs_runner.state.WorkerStateStore.load", return_value=current),
+        patch("src.demucs_runner.state.WorkerStateStore.transition", side_effect=update),
+        patch("src.demucs_runner.state.client", return_value=MagicMock()),
         patch.object(settings, "api_webhook_url_allowlist", [request["callbackUrl"]]),
         patch("src.demucs_runner.requests.post", return_value=response),
         patch(
