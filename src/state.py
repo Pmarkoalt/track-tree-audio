@@ -107,6 +107,10 @@ class WorkerStateStore:
         self.job_key(job_id)
         if purpose not in ("execution", "callback"):
             raise ValueError("Unknown worker lease purpose")
+        # Split execution and recovery already use these deployed key bytes.
+        # Rendition execution and both callback namespaces remain unchanged.
+        if self.kind == "split" and purpose == "execution":
+            return self.prefix + "inference-lease:" + job_id
         return self.prefix + purpose + "-lease:" + job_id
 
     def load(self, job_id: str) -> dict:

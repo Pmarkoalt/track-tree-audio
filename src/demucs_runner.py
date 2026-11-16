@@ -110,7 +110,8 @@ def runtime_environment() -> dict:
 
 
 def infer_stems(
-    request: SplitRequest, input_path: Path, directory: Path, canceled: threading.Event
+    request: SplitRequest, input_path: Path, directory: Path, canceled: threading.Event,
+    *, on_started,
 ):
     # Executed in a killable subprocess; htdemucs is allowlisted, never an arbitrary model/path.
     if request.model != "htdemucs":
@@ -142,7 +143,7 @@ def infer_stems(
             environment=runtime_environment(),
             canceled=canceled,
             timeout_seconds=settings.audio_job_timeout_seconds,
-            on_started=lambda pid: state.patch(str(request.jobId), inferencePid=pid),
+            on_started=on_started,
             failed_message="Demucs inference failed",
             timeout_message="Inference exceeded time budget",
         )
@@ -160,25 +161,28 @@ def infer_stems(
 
 @celery_app.task(bind=True, name="audio.process", max_retries=3)
 def process_audio_split(self, job_id: str):
-    current = state.load(job_id)
+    store = state.worker_store("split")
+    current = store.load(job_id)
     if not current or current.get("status") in ("completed", "failed", "canceled"):
         return
     if current.get("status") == "callback_pending":
         deliver_callback.apply_async(args=[job_id])
         return
     db = state.client()
+    lease_key = store.lease_key(job_id, "execution")
     lease = db.lock(
-        settings.audio_redis_prefix + "inference-lease:" + job_id,
+        lease_key,
         timeout=90,
         blocking=False,
         thread_local=False,
     )
     if not lease.acquire(blocking=False):
         return
+    lease_token = lease.local.token
     try:
         # The pre-lease read is only a fast path. A recovered/redelivered task
         # may have waited while another execution persisted its terminal result.
-        current = state.load(job_id)
+        current = store.load(job_id)
         if not current or current.get("status") in ("completed", "failed", "canceled"):
             return
         if current.get("status") == "callback_pending":
@@ -187,25 +191,56 @@ def process_audio_split(self, job_id: str):
         started = time.monotonic()
         canceled = threading.Event()
         stop = threading.Event()
+        transition_lock = threading.Lock()
         thread = None
         request = SplitRequest.model_validate(current["request"])
+
+        def transition(*, statuses=None, **changes):
+            try:
+                # Heartbeat and process-start/progress share one owner. Serialize
+                # their CAS reads locally; other workers still require the exact
+                # Redis lease token in the same atomic operation as every write.
+                with transition_lock:
+                    return store.transition(
+                        job_id, expected_statuses=statuses or {"processing"},
+                        changes=changes, lease_key=lease_key, lease_token=lease_token,
+                        retention_seconds=settings.audio_job_retention_seconds,
+                    )
+            except state.StateConflict:
+                canceled.set()
+                raise
+
         try:
             attempts = int(current.get("inferenceAttempts", 0)) + 1
+            transition(
+                statuses={"queued", "processing"}, status="processing",
+                inferenceAttempts=attempts if attempts <= 3 else attempts - 1,
+                stage="downloading"
+            )
             if attempts > 3:
                 raise RuntimeError("Inference retry budget exhausted")
-            state.patch(
-                job_id, status="processing", inferenceAttempts=attempts, stage="downloading"
-            )
             initial = refresh(request)
+            transition()
 
             def heartbeat():
                 failures = 0
                 while not stop.wait(20):
+                    # A lost Redis lease is definitive; do not spend the HTTP
+                    # failure budget or allow local inference to keep running.
                     try:
-                        lease.extend(90, replace_ttl=True)
+                        if not lease.extend(90, replace_ttl=True):
+                            canceled.set()
+                            return
+                    except Exception:
+                        canceled.set()
+                        return
+                    try:
+                        transition()
                         fresh = refresh(request)
-                        state.patch(job_id, grants=fresh)
+                        transition(grants=fresh)
                         failures = 0
+                    except state.StateConflict:
+                        return
                     except JobCanceled:
                         canceled.set()
                         return
@@ -221,12 +256,15 @@ def process_audio_split(self, job_id: str):
                 directory = Path(temporary)
                 source = directory / "input.audio"
                 download_audio(initial["audioUrl"], source)
-                state.patch(job_id, stage="inference")
-                paths = infer_stems(request, source, directory, canceled)
+                transition(stage="inference")
+                paths = infer_stems(request, source, directory, canceled,
+                                    on_started=lambda pid: transition(inferencePid=pid))
                 if canceled.is_set():
                     raise JobCanceled()
+                transition()
                 # Renew destination grants after inference, so queue/model/download delay cannot expire PUTs.
                 grants = refresh(request)
+                transition()
                 output_grants = {output["type"]: output for output in grants["outputs"]}
                 results = []
                 total = 0
@@ -245,6 +283,7 @@ def process_audio_split(self, job_id: str):
                     checksum = hashlib.sha256(path.read_bytes()).hexdigest()
                     if canceled.is_set():
                         raise JobCanceled()
+                    transition()
                     with path.open("rb") as data:
                         response = requests.put(
                             output_grants[output.type]["uploadUrl"],
@@ -263,6 +302,7 @@ def process_audio_split(self, job_id: str):
                             "checksumSha256": checksum,
                         }
                     )
+                    transition()
                 payload = {
                     "jobId": str(request.jobId),
                     "versionId": str(request.versionId),
@@ -270,8 +310,10 @@ def process_audio_split(self, job_id: str):
                     "stems": results,
                     "processingTimeMs": round((time.monotonic() - started) * 1000),
                 }
+        except state.StateConflict:
+            return
         except JobCanceled:
-            state.patch(job_id, status="canceled", stage="canceled")
+            transition(status="canceled", stage="canceled")
             return
         except Exception:
             # No URLs, secrets, provider errors or local paths in browser-visible failures.
@@ -290,13 +332,15 @@ def process_audio_split(self, job_id: str):
         WebhookPayload.model_validate(payload)
         # Persist before releasing execution ownership or enqueueing delivery.
         # Recovery must see callback_pending as soon as the inference lease is free.
-        state.patch(job_id, status="callback_pending", callback=payload, stage="delivering")
+        transition(status="callback_pending", callback=payload, stage="delivering")
+        deliver_callback.apply_async(args=[job_id], task_id="callback:" + job_id)
+    except state.StateConflict:
+        return
     finally:
         try:
             lease.release()
         except Exception:
             pass
-    deliver_callback.apply_async(args=[job_id], task_id="callback:" + job_id)
 
 
 @celery_app.task(bind=True, name="audio.callback", max_retries=12)
@@ -388,7 +432,7 @@ def recover_audio_jobs():
             deliver_callback.apply_async(args=[job_id])
             count += 1
         elif current.get("status") in ("queued", "processing") and not db.exists(
-            settings.audio_redis_prefix + "inference-lease:" + job_id
+            state.worker_store("split").lease_key(job_id, "execution")
         ):
             process_audio_split.apply_async(
                 args=[job_id], task_id="inference:" + job_id
