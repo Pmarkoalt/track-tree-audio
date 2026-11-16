@@ -175,116 +175,127 @@ def process_audio_split(self, job_id: str):
     )
     if not lease.acquire(blocking=False):
         return
-    started = time.monotonic()
-    canceled = threading.Event()
-    stop = threading.Event()
-    thread = None
-    request = SplitRequest.model_validate(current["request"])
     try:
-        attempts = int(current.get("inferenceAttempts", 0)) + 1
-        if attempts > 3:
-            raise RuntimeError("Inference retry budget exhausted")
-        state.patch(
-            job_id, status="processing", inferenceAttempts=attempts, stage="downloading"
-        )
-        initial = refresh(request)
+        # The pre-lease read is only a fast path. A recovered/redelivered task
+        # may have waited while another execution persisted its terminal result.
+        current = state.load(job_id)
+        if not current or current.get("status") in ("completed", "failed", "canceled"):
+            return
+        if current.get("status") == "callback_pending":
+            deliver_callback.apply_async(args=[job_id])
+            return
+        started = time.monotonic()
+        canceled = threading.Event()
+        stop = threading.Event()
+        thread = None
+        request = SplitRequest.model_validate(current["request"])
+        try:
+            attempts = int(current.get("inferenceAttempts", 0)) + 1
+            if attempts > 3:
+                raise RuntimeError("Inference retry budget exhausted")
+            state.patch(
+                job_id, status="processing", inferenceAttempts=attempts, stage="downloading"
+            )
+            initial = refresh(request)
 
-        def heartbeat():
-            failures = 0
-            while not stop.wait(20):
-                try:
-                    lease.extend(90, replace_ttl=True)
-                    fresh = refresh(request)
-                    state.patch(job_id, grants=fresh)
-                    failures = 0
-                except JobCanceled:
-                    canceled.set()
-                    return
-                except Exception:
-                    failures += 1
-                    if failures >= 3:
+            def heartbeat():
+                failures = 0
+                while not stop.wait(20):
+                    try:
+                        lease.extend(90, replace_ttl=True)
+                        fresh = refresh(request)
+                        state.patch(job_id, grants=fresh)
+                        failures = 0
+                    except JobCanceled:
                         canceled.set()
                         return
+                    except Exception:
+                        failures += 1
+                        if failures >= 3:
+                            canceled.set()
+                            return
 
-        thread = threading.Thread(target=heartbeat, daemon=True)
-        thread.start()
-        with tempfile.TemporaryDirectory(prefix="track-tree-demucs-") as temporary:
-            directory = Path(temporary)
-            source = directory / "input.audio"
-            download_audio(initial["audioUrl"], source)
-            state.patch(job_id, stage="inference")
-            paths = infer_stems(request, source, directory, canceled)
-            if canceled.is_set():
-                raise JobCanceled()
-            # Renew destination grants after inference, so queue/model/download delay cannot expire PUTs.
-            grants = refresh(request)
-            output_grants = {output["type"]: output for output in grants["outputs"]}
-            results = []
-            total = 0
-            for output in request.outputs:
-                path = paths[output.type]
-                if not path.is_file():
-                    raise ValueError("Expected model output is missing")
-                size = path.stat().st_size
-                total += size
-                if total > settings.audio_max_output_bytes:
-                    raise ValueError("Outputs exceed processing limit")
-                with wave.open(str(path), "rb") as audio:
-                    duration_ms = round(
-                        audio.getnframes() / audio.getframerate() * 1000
-                    )
-                checksum = hashlib.sha256(path.read_bytes()).hexdigest()
+            thread = threading.Thread(target=heartbeat, daemon=True)
+            thread.start()
+            with tempfile.TemporaryDirectory(prefix="track-tree-demucs-") as temporary:
+                directory = Path(temporary)
+                source = directory / "input.audio"
+                download_audio(initial["audioUrl"], source)
+                state.patch(job_id, stage="inference")
+                paths = infer_stems(request, source, directory, canceled)
                 if canceled.is_set():
                     raise JobCanceled()
-                with path.open("rb") as data:
-                    response = requests.put(
-                        output_grants[output.type]["uploadUrl"],
-                        data=data,
-                        headers={"Content-Type": "audio/wav"},
-                        timeout=(5, 120),
-                        allow_redirects=False,
+                # Renew destination grants after inference, so queue/model/download delay cannot expire PUTs.
+                grants = refresh(request)
+                output_grants = {output["type"]: output for output in grants["outputs"]}
+                results = []
+                total = 0
+                for output in request.outputs:
+                    path = paths[output.type]
+                    if not path.is_file():
+                        raise ValueError("Expected model output is missing")
+                    size = path.stat().st_size
+                    total += size
+                    if total > settings.audio_max_output_bytes:
+                        raise ValueError("Outputs exceed processing limit")
+                    with wave.open(str(path), "rb") as audio:
+                        duration_ms = round(
+                            audio.getnframes() / audio.getframerate() * 1000
+                        )
+                    checksum = hashlib.sha256(path.read_bytes()).hexdigest()
+                    if canceled.is_set():
+                        raise JobCanceled()
+                    with path.open("rb") as data:
+                        response = requests.put(
+                            output_grants[output.type]["uploadUrl"],
+                            data=data,
+                            headers={"Content-Type": "audio/wav"},
+                            timeout=(5, 120),
+                            allow_redirects=False,
+                        )
+                        response.raise_for_status()
+                    results.append(
+                        {
+                            "type": output.type,
+                            "fileKey": output.fileKey,
+                            "sizeBytes": size,
+                            "durationMs": duration_ms,
+                            "checksumSha256": checksum,
+                        }
                     )
-                    response.raise_for_status()
-                results.append(
-                    {
-                        "type": output.type,
-                        "fileKey": output.fileKey,
-                        "sizeBytes": size,
-                        "durationMs": duration_ms,
-                        "checksumSha256": checksum,
-                    }
-                )
+                payload = {
+                    "jobId": str(request.jobId),
+                    "versionId": str(request.versionId),
+                    "status": "completed",
+                    "stems": results,
+                    "processingTimeMs": round((time.monotonic() - started) * 1000),
+                }
+        except JobCanceled:
+            state.patch(job_id, status="canceled", stage="canceled")
+            return
+        except Exception:
+            # No URLs, secrets, provider errors or local paths in browser-visible failures.
             payload = {
                 "jobId": str(request.jobId),
                 "versionId": str(request.versionId),
-                "status": "completed",
-                "stems": results,
+                "status": "failed",
+                "stems": [],
                 "processingTimeMs": round((time.monotonic() - started) * 1000),
+                "error": "Audio processing failed; check the worker configuration and retry the job",
             }
-    except JobCanceled:
-        state.patch(job_id, status="canceled", stage="canceled")
-        return
-    except Exception:
-        # No URLs, secrets, provider errors or local paths in browser-visible failures.
-        payload = {
-            "jobId": str(request.jobId),
-            "versionId": str(request.versionId),
-            "status": "failed",
-            "stems": [],
-            "processingTimeMs": round((time.monotonic() - started) * 1000),
-            "error": "Audio processing failed; check the worker configuration and retry the job",
-        }
+        finally:
+            stop.set()
+            if thread:
+                thread.join(timeout=20)
+        WebhookPayload.model_validate(payload)
+        # Persist before releasing execution ownership or enqueueing delivery.
+        # Recovery must see callback_pending as soon as the inference lease is free.
+        state.patch(job_id, status="callback_pending", callback=payload, stage="delivering")
     finally:
-        stop.set()
-        if thread:
-            thread.join(timeout=20)
         try:
             lease.release()
         except Exception:
             pass
-    WebhookPayload.model_validate(payload)
-    # Persist before enqueue. Callback redelivery never re-enters inference.
-    state.patch(job_id, status="callback_pending", callback=payload, stage="delivering")
     deliver_callback.apply_async(args=[job_id], task_id="callback:" + job_id)
 
 
