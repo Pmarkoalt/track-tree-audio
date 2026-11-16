@@ -15,6 +15,14 @@ from src.env import settings
 from test_split_callbacks import ControlledRedis
 
 
+def upload_response():
+    response = runner.requests.Response()
+    response.status_code = 200
+    response._content = b""
+    response._content_consumed = True
+    return response
+
+
 @pytest.fixture
 def execution(monkeypatch):
     fixture = Path(__file__).parents[1] / "track-tree-contracts/fixtures/audio-protocol.json"
@@ -59,7 +67,7 @@ def execution(monkeypatch):
 
     monkeypatch.setattr(runner, "infer_stems", infer)
     monkeypatch.setattr(runner.requests, "put", lambda *_a, **_k: uploads.append(None) or
-                        SimpleNamespace(raise_for_status=lambda: None))
+                        upload_response())
 
     def replace(status):
         # Exact deployed key; tests detect accidentally moving execution ownership.
@@ -130,7 +138,7 @@ def test_expired_upload_result_cannot_publish_callback(execution, monkeypatch, s
 
     def upload(*_a, **_k):
         successor.append(execution.replace(status))
-        return SimpleNamespace(raise_for_status=lambda: None)
+        return upload_response()
 
     monkeypatch.setattr(runner.requests, "put", upload)
     runner.process_audio_split.run(execution.job_id)

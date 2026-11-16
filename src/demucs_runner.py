@@ -285,14 +285,19 @@ def process_audio_split(self, job_id: str):
                         raise JobCanceled()
                     transition()
                     with path.open("rb") as data:
-                        response = requests.put(
+                        with requests.put(
                             output_grants[output.type]["uploadUrl"],
                             data=data,
                             headers={"Content-Type": "audio/wav"},
                             timeout=(5, 120),
                             allow_redirects=False,
-                        )
-                        response.raise_for_status()
+                            stream=True,
+                        ) as response:
+                            response.raise_for_status()
+                            if response.status_code not in (200, 201, 204):
+                                raise RuntimeError("Unexpected output upload response")
+                    if canceled.is_set():
+                        raise JobCanceled()
                     results.append(
                         {
                             "type": output.type,
@@ -330,6 +335,9 @@ def process_audio_split(self, job_id: str):
             if thread:
                 thread.join(timeout=20)
         WebhookPayload.model_validate(payload)
+        if canceled.is_set():
+            transition(status="canceled", stage="canceled")
+            return
         # Persist before releasing execution ownership or enqueueing delivery.
         # Recovery must see callback_pending as soon as the inference lease is free.
         transition(status="callback_pending", callback=payload, stage="delivering")
