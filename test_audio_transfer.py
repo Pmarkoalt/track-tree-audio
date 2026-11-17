@@ -274,15 +274,52 @@ def test_actual_managed_child_reports_pre_network_failure_and_reaps(context, mon
     from src import managed_process
 
     original = managed_process.run_managed
+    original_cleanup = managed_process._remove_created
     observed = []
+
+    def cleanup(directory, original_paths):
+        # Supervision may remove a completed report before _execute can read it.
+        # Retain only presence booleans, never descriptor/provider contents.
+        try:
+            reports = [{"result_present": (path / "result.json").exists(),
+                        "response_present": (path / "response.bin").exists()}
+                       for path in directory.glob("track-tree-transfer-*")]
+            print("managed_child_cleanup:" + json.dumps(reports, sort_keys=True))
+        except Exception:
+            pass  # Optional observation must not replace the real failure.
+        finally:
+            original_cleanup(directory, original_paths)
 
     def run(command, **options):
         assert "synthetic-capability" not in repr(command)
         assert "TRACK_TREE_SYNTHETIC_SECRET" not in options["environment"]
-        return original(command, **options, on_started=observed.append)
+        try:
+            return original(command, **options, on_started=observed.append)
+        except Exception as error:
+            # _execute deliberately hides internal errors. Preserve a bounded,
+            # allowlisted test diagnostic without raw messages, args or paths.
+            try:
+                kinds = (managed_process.ProcessCanceled, managed_process.ProcessDeadline,
+                         managed_process.ProcessLimit, managed_process.ProcessFailed,
+                         managed_process.SupervisorReceiptError, ValueError, OSError)
+                kind = next((item.__name__ for item in kinds if isinstance(error, item)), "UnexpectedError")
+                frames = []
+                trace = error.__traceback__
+                while trace is not None:
+                    code = trace.tb_frame.f_code
+                    if code.co_filename == managed_process.__file__ and code.co_name in {
+                        "run_managed", "_tree", "_sample_owned_rss", "_kill_group", "check", "drain",
+                    }:
+                        frames.append({"function": code.co_name, "line": trace.tb_lineno})
+                    trace = trace.tb_next
+                print("managed_child_diagnostic:" + json.dumps({"kind": kind, "frames": frames}, sort_keys=True))
+            except Exception:
+                pass  # Re-raise the original supervisor exception below.
+            raise
 
     monkeypatch.setenv("TRACK_TREE_SYNTHETIC_SECRET", "do-not-inherit")
     monkeypatch.setattr(managed_process, "run_managed", run)
+    monkeypatch.setattr(managed_process, "_remove_created", cleanup)
     deadline = time.monotonic() + 5
     # Invalid local descriptor is rejected before a Session or socket operation.
     spec = {"operation": "control", "url": "https://invalid.test/synthetic-capability",
