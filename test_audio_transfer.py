@@ -1,9 +1,11 @@
 """Offline unit evidence for private transfer boundaries; no listener or service."""
 
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import threading
 import time
 from unittest.mock import Mock
@@ -270,6 +272,138 @@ def test_private_child_rejects_invalid_descriptor_limits(changed):
         child._validate_spec({**spec, **changed})
 
 
+def _run_with_managed_diagnostic(original, command, *, observed, **options):
+    from src import managed_process
+
+    try:
+        return original(command, **options, on_started=observed.append)
+    except Exception as error:
+        # _execute deliberately hides internal errors. Preserve only safe
+        # test observations; observation failure must not replace this error.
+        try:
+            kinds = (managed_process.ProcessCanceled, managed_process.ProcessDeadline,
+                     managed_process.ProcessLimit, managed_process.ProcessFailed,
+                     managed_process.SupervisorReceiptError, subprocess.TimeoutExpired,
+                     ValueError, OSError)
+            chain = []
+            seen = set()
+            current = error
+            while current is not None and len(chain) < 4 and id(current) not in seen:
+                seen.add(id(current))
+                kind = next((item.__name__ for item in kinds if isinstance(current, item)), "UnexpectedError")
+                frames = []
+                trace = current.__traceback__
+                while trace is not None and len(frames) < 16:
+                    code = trace.tb_frame.f_code
+                    if code.co_filename == managed_process.__file__ and code.co_name in {
+                        "run_managed", "_tree", "_sample_owned_rss", "_kill_group", "check", "drain",
+                    }:
+                        frames.append({"function": code.co_name, "line": trace.tb_lineno})
+                    trace = trace.tb_next
+                entry = {"kind": kind, "frames": frames}
+                if isinstance(current, OSError) and type(current.errno) is int:
+                    entry["errno"] = current.errno
+                chain.append(entry)
+                # from None suppresses presentation, but the context remains
+                # useful for this bounded, fixed-field forensic observation.
+                current = current.__cause__ if current.__cause__ is not None else current.__context__
+            print("managed_child_diagnostic:" + json.dumps({"kind": chain[0]["kind"],
+                  "frames": chain[0]["frames"], "chain": chain}, sort_keys=True))
+        except Exception:
+            pass
+        raise
+
+
+@pytest.mark.parametrize("cause,kind,number", [
+    (BlockingIOError(errno.EAGAIN, "synthetic-private", "/synthetic-private"), "OSError", errno.EAGAIN),
+    (ValueError("synthetic-private"), "ValueError", None),
+    (subprocess.TimeoutExpired(["synthetic-private"], 0.1), "TimeoutExpired", None),
+])
+def test_managed_diagnostic_distinguishes_collapsed_sampler_causes(capsys, cause, kind, number):
+    from src import managed_process
+
+    def fail(*_, **__):
+        try:
+            raise cause
+        except Exception:
+            raise managed_process.ProcessLimit("synthetic-private") from None
+
+    with pytest.raises(managed_process.ProcessLimit):
+        _run_with_managed_diagnostic(fail, [], observed=[])
+    output = capsys.readouterr().out
+    diagnostic = json.loads(output.removeprefix("managed_child_diagnostic:"))
+    chain = diagnostic.get("chain", [])
+    assert [entry["kind"] for entry in chain] == ["ProcessLimit", kind]
+    assert chain[1].get("errno") == number
+    assert "synthetic-private" not in output
+
+
+def test_managed_diagnostic_retains_cleanup_precedence_chain(capsys):
+    from src import managed_process
+
+    def fail(*_, **__):
+        try:
+            try:
+                raise BlockingIOError(errno.EAGAIN, "synthetic-private")
+            except OSError:
+                raise managed_process.ProcessLimit("synthetic-private") from None
+        finally:
+            try:
+                raise PermissionError(errno.EPERM, "synthetic-private", "/synthetic-private")
+            except OSError:
+                raise managed_process.ProcessFailed("synthetic-private") from None
+
+    with pytest.raises(managed_process.ProcessFailed):
+        _run_with_managed_diagnostic(fail, [], observed=[])
+    output = capsys.readouterr().out
+    diagnostic = json.loads(output.removeprefix("managed_child_diagnostic:"))
+    chain = diagnostic.get("chain", [])
+    assert [entry["kind"] for entry in chain] == ["ProcessFailed", "OSError", "ProcessLimit", "OSError"]
+    assert [entry.get("errno") for entry in chain] == [None, errno.EPERM, None, errno.EAGAIN]
+    assert "synthetic-private" not in output
+
+
+@pytest.mark.parametrize("length,expected", [(2, 2), (6, 4)])
+def test_managed_diagnostic_bounds_unique_exception_chain(capsys, length, expected):
+    errors = [RuntimeError("synthetic-private") for _ in range(length)]
+    for index, error in enumerate(errors):
+        error.__context__ = errors[(index + 1) % length]
+
+    def fail(*_, **__):
+        raise errors[0]
+
+    with pytest.raises(RuntimeError) as failure:
+        _run_with_managed_diagnostic(fail, [], observed=[])
+    assert failure.value is errors[0]
+    output = capsys.readouterr().out
+    diagnostic = json.loads(output.removeprefix("managed_child_diagnostic:"))
+    chain = diagnostic.get("chain", [])
+    assert len(chain) == expected
+    assert all(entry == {"kind": "UnexpectedError", "frames": []} for entry in chain)
+    assert "synthetic-private" not in output
+
+
+@pytest.mark.parametrize("observer", ["json", "print"])
+def test_managed_diagnostic_observer_failure_preserves_original(monkeypatch, observer):
+    from src import managed_process
+
+    original = managed_process.ProcessLimit("synthetic-private-original")
+
+    def fail(*_, **__):
+        raise original
+
+    def broken_observer(*_, **__):
+        raise RuntimeError("synthetic-private-observer")
+
+    if observer == "json":
+        monkeypatch.setattr(json, "dumps", broken_observer)
+    else:
+        monkeypatch.setattr("builtins.print", broken_observer)
+    with pytest.raises(managed_process.ProcessLimit) as failure:
+        _run_with_managed_diagnostic(fail, [], observed=[])
+    assert failure.value is original
+
+
 def test_actual_managed_child_reports_pre_network_failure_and_reaps(context, monkeypatch):
     from src import managed_process
 
@@ -293,29 +427,7 @@ def test_actual_managed_child_reports_pre_network_failure_and_reaps(context, mon
     def run(command, **options):
         assert "synthetic-capability" not in repr(command)
         assert "TRACK_TREE_SYNTHETIC_SECRET" not in options["environment"]
-        try:
-            return original(command, **options, on_started=observed.append)
-        except Exception as error:
-            # _execute deliberately hides internal errors. Preserve a bounded,
-            # allowlisted test diagnostic without raw messages, args or paths.
-            try:
-                kinds = (managed_process.ProcessCanceled, managed_process.ProcessDeadline,
-                         managed_process.ProcessLimit, managed_process.ProcessFailed,
-                         managed_process.SupervisorReceiptError, ValueError, OSError)
-                kind = next((item.__name__ for item in kinds if isinstance(error, item)), "UnexpectedError")
-                frames = []
-                trace = error.__traceback__
-                while trace is not None:
-                    code = trace.tb_frame.f_code
-                    if code.co_filename == managed_process.__file__ and code.co_name in {
-                        "run_managed", "_tree", "_sample_owned_rss", "_kill_group", "check", "drain",
-                    }:
-                        frames.append({"function": code.co_name, "line": trace.tb_lineno})
-                    trace = trace.tb_next
-                print("managed_child_diagnostic:" + json.dumps({"kind": kind, "frames": frames}, sort_keys=True))
-            except Exception:
-                pass  # Re-raise the original supervisor exception below.
-            raise
+        return _run_with_managed_diagnostic(original, command, observed=observed, **options)
 
     monkeypatch.setenv("TRACK_TREE_SYNTHETIC_SECRET", "do-not-inherit")
     monkeypatch.setattr(managed_process, "run_managed", run)
