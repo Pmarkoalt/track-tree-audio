@@ -488,3 +488,59 @@ def test_pcm24_unavailable_cold_release_is_retryable_only_after_auth(harness,tmp
     assert unavailable.value.code=="RENDITION_SERVICE_UNAVAILABLE" and unavailable.value.status_code==503
     assert not harness.db.store.rows and not harness.queued
     assert jobs.accept_rendition(*signed(harness,harness.enqueue),runtime=harness.runtime,enabled=True)["status"]=="accepted"
+
+
+def test_compact_job_requires_explicit_admission_and_delivers_one_encoded_result(harness):
+    release = json.loads((CONTRACTS / "fixtures/rendition-protocol-v3.json").read_bytes())
+    template = next(case["payload"] for case in release["cases"] if case["name"] == "enqueue")
+    identity = harness.identity
+    source_bytes = bytes(template["identity"]["source"]["sizeBytes"])
+    identity.update(protocolVersion="3", profile=template["identity"]["profile"], source={
+        **template["identity"]["source"], "checksumSha256": hashlib.sha256(source_bytes).hexdigest(),
+    }, output={**identity["output"], "maxSizeBytes": 4194304})
+    harness.enqueue["grants"]["output"]["headers"] = {"Content-Type": "audio/ogg"}
+
+    def download(url, destination, **options):
+        harness.counts["download"] += 1
+        destination.write_bytes(source_bytes)
+        return TransferResult(200, size_bytes=len(source_bytes), checksum_sha256=identity["source"]["checksumSha256"])
+
+    def encode(selected, source, destination, **options):
+        assert selected == identity and destination.suffix == ".ogg"
+        harness.counts["encode"] += 1
+        payload = b"controlled encoded output"
+        destination.write_bytes(payload)
+        return SimpleNamespace(checksum_sha256=hashlib.sha256(payload).hexdigest(), size_bytes=len(payload),
+                               metadata={"mimeType": "audio/ogg", "codec": "opus", "channels": 2, "sampleRateHz": 48000,
+                                         "preSkipFrames": 312, "finalGranulePosition": identity["source"]["sampleCount"] + 312,
+                                         "sizeBytes": len(payload)})
+
+    original_upload = harness.runtime.upload
+    def upload(url, path, **options):
+        assert options["content_type"] == "audio/ogg" and options["max_bytes"] == identity["output"]["maxSizeBytes"]
+        return original_upload(url, path, **options)
+
+    harness.runtime.download, harness.runtime.encode, harness.runtime.upload = download, encode, upload
+    request = signed(harness, harness.enqueue)
+    with pytest.raises(jobs.RenditionJobError) as denied:
+        jobs.accept_rendition(*request, runtime=harness.runtime, enabled=True, pcm24_enabled=True)
+    assert denied.value.status_code == 503 and not harness.queued
+    jobs.accept_rendition(*request, runtime=harness.runtime, enabled=True, data_saving_enabled=True)
+    jobs.execute_rendition(identity["jobId"], runtime=harness.runtime)
+    receipt = terminal(harness)
+    assert receipt["status"] == "completed" and "pcmChecksumSha256" not in receipt["output"]
+    assert receipt["output"]["metadata"]["mimeType"] == "audio/ogg"
+    jobs.execute_rendition(identity["jobId"], runtime=harness.runtime)
+    assert harness.counts == {"download": 1, "upload": 1, "encode": 1}
+
+
+def test_compact_admission_rechecks_release_after_cached_validation(harness, tmp_path, monkeypatch):
+    from src import rendition_models
+    release = json.loads((CONTRACTS / "fixtures/rendition-protocol-v3.json").read_bytes())
+    payload = next(case["payload"] for case in release["cases"] if case["name"] == "enqueue")
+    rendition_models.validate_model("RenditionEnqueue", payload, protocol_version="3")
+    monkeypatch.setattr(rendition_models, "V3_SCHEMA_PATH", tmp_path / "unavailable.schema.json")
+    with pytest.raises(jobs.RenditionJobError) as rejected:
+        jobs.accept_rendition(*signed(harness, payload), runtime=harness.runtime, enabled=True, data_saving_enabled=True)
+    assert rejected.value.status_code == 503
+    assert not harness.queued and not harness.db.store.rows

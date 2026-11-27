@@ -46,6 +46,8 @@ class ProcessLimits:
     max_capture_bytes: int = 65536
     max_threads: int = 2
     poll_interval_seconds: float = 0.1
+    # RLIMIT_FSIZE may constrain new output more tightly than the existing source.
+    max_child_file_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -77,6 +79,10 @@ def _validate_limits(limits: ProcessLimits) -> None:
     ):
         if type(value) is not int or not 1 <= value <= ceiling:
             raise ValueError("Invalid managed process limit")
+    if limits.max_child_file_bytes is not None and (
+        type(limits.max_child_file_bytes) is not int or not 1 <= limits.max_child_file_bytes <= limits.max_file_bytes
+    ):
+        raise ValueError("Invalid child output file limit")
     if not math.isfinite(limits.poll_interval_seconds) or not 0 < limits.poll_interval_seconds <= 0.1:
         raise ValueError("Invalid managed process sampling interval")
 
@@ -260,7 +266,7 @@ def run_managed(
     if context:
         environment = context.child_environment(environment, media_id)
     payload = json.dumps({"command": list(command), "environment": environment,
-                          "maxFileBytes": limits.max_file_bytes if limits else None}).encode()
+                          "maxFileBytes": (limits.max_child_file_bytes or limits.max_file_bytes) if limits else None}).encode()
     if len(payload) > _MAX_GATE_BYTES:
         raise ValueError("Managed command descriptor is too large")
     helper_environment = {"PATH": os.defpath, "PYTHONNOUSERSITE": "1"}

@@ -276,17 +276,25 @@ def test_callback_canonical_url_rejects_credentials_fragment_or_query(url):
 
 V2 = json.loads((CONTRACTS / "fixtures/rendition-protocol-v2.json").read_bytes())
 
-@pytest.mark.parametrize("case", V2["cases"], ids=lambda c: c["name"])
-def test_pcm24_release_vectors(case):
-    from src.rendition_models import parse_model
-    name = case["schema"].replace("RenditionV2", "Rendition")
-    assert parse_model(name, case["rawBody"].encode(), protocol_version="2") == case["payload"]
+V3 = json.loads((CONTRACTS / "fixtures/rendition-protocol-v3.json").read_bytes())
+def rendition_vectors(group):
+    return [pytest.param(version, case, id=f"v{version}-{case['name']}")
+            for version, release in [("2", V2), ("3", V3)] for case in release[group]]
 
-@pytest.mark.parametrize("case", V2["negativePayloads"], ids=lambda c: c["name"])
-def test_pcm24_rejects_mixed_release(case):
+
+@pytest.mark.parametrize("version,case", rendition_vectors("cases"))
+def test_negotiated_release_vectors(version, case):
+    from src.rendition_models import parse_model
+    name = case["schema"].replace("RenditionV" + version, "Rendition")
+    assert parse_model(name, case["rawBody"].encode(), protocol_version=version) == case["payload"]
+
+
+@pytest.mark.parametrize("version,case", rendition_vectors("negativePayloads"))
+def test_negotiated_release_rejects_mismatched_payloads(version, case):
     from src.rendition_models import validate_model
     with pytest.raises(ValueError):
-        validate_model(case["schema"].replace("RenditionV2", "Rendition"), case["payload"], protocol_version="2")
+        validate_model(case["schema"].replace("RenditionV" + version, "Rendition"), case["payload"], protocol_version=version)
+
 
 def test_pcm24_standalone_metadata_needs_trusted_expected_release():
     from src.rendition_models import validate_model

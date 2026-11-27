@@ -1,4 +1,4 @@
-"""Strict Python binding to the exact frozen RND-1-v1 generated artifact.
+"""Strict Python binding to the pinned, negotiated rendition protocol artifacts.
 
 The artifact owns shapes/literals. Explicit refinements below mirror canonical
 Zod cross-field rules that JSONschema cannot express. No protocol is inferred
@@ -23,6 +23,8 @@ SCHEMA_SHA256 = "e5f8fe8784572caefda8c83deb2262004f0fc172d21f011260a2ad061561e40
 SCHEMA_PATH = Path(__file__).with_name("contracts") / "rendition-protocol.schema.json"
 V2_SCHEMA_PATH = SCHEMA_PATH.with_name("rendition-protocol-v2.schema.json")
 V2_SCHEMA_SHA256 = "c7cef3481c34877f824422c9f9ccf9e5ea5ec72805ce4d84e5023957528a32fc"
+V3_SCHEMA_PATH = SCHEMA_PATH.with_name("rendition-protocol-v3.schema.json")
+V3_SCHEMA_SHA256 = "dae87c91a7dd725447a1a0e67ae42abbe144d4316fed17dbcd5f89df3bcf3fc6"
 MAX_SIGNED_BYTES = 65536
 _UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _DATE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?Z$", re.ASCII)
@@ -59,8 +61,10 @@ def timestamp_ms(value: str) -> int:
 
 
 def _artifact(version):
-    _require(version in ("1", "2"))
-    path, pin = (SCHEMA_PATH, SCHEMA_SHA256) if version == "1" else (V2_SCHEMA_PATH, V2_SCHEMA_SHA256)
+    releases = {"1": (SCHEMA_PATH, SCHEMA_SHA256), "2": (V2_SCHEMA_PATH, V2_SCHEMA_SHA256),
+                "3": (V3_SCHEMA_PATH, V3_SCHEMA_SHA256)}
+    _require(version in releases)
+    path, pin = releases[version]
     try:
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
             info = os.fstat(source.fileno())
@@ -69,7 +73,7 @@ def _artifact(version):
             _require(hashlib.sha256(raw).hexdigest() == pin)
             return raw
     except Exception:
-        if version == "2":
+        if version in ("2", "3"):
             raise RenditionReleaseUnavailable() from None
         raise RenditionProtocolError() from None
 
@@ -78,7 +82,11 @@ def verify_pcm24_release():
     _artifact("2")
 
 
-@lru_cache(maxsize=2)
+def verify_opus_release():
+    _artifact("3")
+
+
+@lru_cache(maxsize=3)
 def _definitions(version="1"):
     return json.loads(_artifact(version))["$defs"]
 
@@ -197,7 +205,7 @@ def _invariants(value, version="1"):
             _http_url(item, control=True)
         _invariants(item, version)
     if "sampleCount" in value and "durationMs" in value and "sampleRateHz" in value:
-        if version == "2":
+        if version in ("2", "3"):
             frames = value["sampleCount"]
             _require(value["durationMs"] == (frames + 24) // 48 and 288000 <= frames <= 8640000)
             if value.get("codec") == "pcm_s24le":
@@ -226,7 +234,7 @@ def _invariants(value, version="1"):
     if value.get("action") == "callback":
         identity = value["identity"]
         _require(timestamp_ms(value["finishedAt"]) >= timestamp_ms(identity["createdAt"]))
-        if version == "2":
+        if version in ("2", "3"):
             elapsed = timestamp_ms(value["finishedAt"]) - timestamp_ms(identity["createdAt"])
             _require(value["processingTimeMs"] <= elapsed + 1)
         if value["status"] == "completed":
@@ -235,8 +243,11 @@ def _invariants(value, version="1"):
             _require(timestamp_ms(value["finishedAt"]) <= timestamp_ms(identity["deadlineAt"]))
             _require(output["allocationId"] == identity["output"]["id"] and output["fileKey"] == identity["output"]["fileKey"])
             _require(output["metadata"]["sizeBytes"] <= identity["output"]["maxSizeBytes"])
-            _require(output["pcmChecksumSha256"] == source["pcmChecksumSha256"])
-            _require(all(output["metadata"][key] == source[key] for key in ("sampleRateHz", "sampleCount", "durationMs")))
+            if version == "3":
+                _require(output["metadata"]["finalGranulePosition"] - output["metadata"]["preSkipFrames"] == source["sampleCount"])
+            else:
+                _require(output["pcmChecksumSha256"] == source["pcmChecksumSha256"])
+                _require(all(output["metadata"][key] == source[key] for key in ("sampleRateHz", "sampleCount", "durationMs")))
     if all(key in value for key in ("canCancel", "failureCode", "renditionId", "status")):
         _require(not value["canCancel"] or value["status"] in ("queued", "processing"))
         _require((value["status"] == "completed") == (value["renditionId"] is not None))
@@ -268,7 +279,9 @@ def validate_model(name: str, value: Any, *, protocol_version=None) -> Any:
             identity = value if name == "RenditionIdentity" else value.get("identity", {}) if isinstance(value, dict) else {}
             protocol_version = identity.get("protocolVersion", "1") if isinstance(identity, dict) else "1"
         definitions = _definitions(protocol_version)
-        selected = "RenditionV2" + name[len("Rendition"):] if protocol_version == "2" else name
+        selected = f"RenditionV{protocol_version}" + name[len("Rendition"):] if protocol_version in ("2", "3") else name
+        if protocol_version == "3" and name == "RenditionSource":
+            selected = "RenditionV2Source"  # The compact profile reuses the PCM24 source binding.
         if selected not in definitions:
             selected = name
         _require(selected in definitions)

@@ -1,11 +1,11 @@
-"""Frozen RND-1 source-rate FLAC execution and independent PCM verification.
+"""Bounded source verification and encoding of signed FLAC and Opus listening profiles.
 
 The trusted job layer allocates local files; uploaded data never supplies paths,
 executables, switches or a codec catalog. Canonical bindings own wire validation.
 """
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 import hashlib
 import json
@@ -18,6 +18,7 @@ import threading
 import time
 
 from .env import settings
+from .rendition_opus import read_opus_timing, render_opus
 from .managed_process import ProcessCanceled, ProcessDeadline, ProcessFailed, ProcessLimit, ProcessLimits, run_managed
 from .rendition_models import validate_identity, validate_model
 
@@ -53,6 +54,23 @@ class RenditionInspection:
             "bitDepth": self.bit_depth, "sampleCount": self.sample_count,
             "durationMs": self.duration_ms, "sizeBytes": self.size_bytes,
         }, protocol_version=self.protocol_version)
+
+
+@dataclass(frozen=True)
+class OpusInspection:
+    checksum_sha256: str
+    size_bytes: int
+    pre_skip: int
+    final_granule: int
+    max_sampled_owned_rss_bytes: int
+    elapsed_ms: int
+
+    @property
+    def metadata(self) -> dict:
+        return validate_model("RenditionMetadata", {
+            "mimeType": "audio/ogg", "codec": "opus", "channels": 2, "sampleRateHz": 48000,
+            "preSkipFrames": self.pre_skip, "finalGranulePosition": self.final_granule, "sizeBytes": self.size_bytes,
+        }, protocol_version="3")
 
 
 def _check(canceled: threading.Event, deadline: float) -> None:
@@ -191,13 +209,13 @@ def _runtime() -> tuple[str, str, dict]:
 
 def encode_rendition(
     identity: dict, source: Path, destination: Path, *, deadline: float, canceled: threading.Event,
-) -> RenditionInspection:
-    """Produce one exact frozen FLAC result, retaining output only on success.
+) -> RenditionInspection | OpusInspection:
+    """Produce and verify the explicitly signed profile, retaining output only on success.
 
     All paths come from the trusted job allocator, within one private directory.
     Source bytes/decoded PCM/rate/channel/frame identity are verified before
     encoding and source bytes again afterward. A new full raw decode verifies
-    the output independently; no frame trimming, gain or resampling is applied.
+    sample coverage independently. FLAC also requires bit-exact PCM equality.
     """
     started = time.monotonic()
     owned = []
@@ -226,7 +244,8 @@ def encode_rendition(
             max_threads=policy["maxThreads"], poll_interval_seconds=policy["rssSampleIntervalMs"] / 1000,
         )
         expected = identity["source"]
-        pcm24 = identity["protocolVersion"] == "2"
+        compact = identity["protocolVersion"] == "3"
+        pcm24 = identity["protocolVersion"] in ("2", "3")
         depth = 24 if pcm24 else 16
         codec = "pcm_s24le" if pcm24 else "pcm_s16le"
         sample_fmt = "s32" if pcm24 else "s16"
@@ -238,10 +257,11 @@ def encode_rendition(
         ffmpeg, ffprobe, environment = _runtime()
         peaks = []
 
-        def execute(command: list[str], *, capture=False):
+        def execute(command: list[str], *, capture=False, encoded_limit=None):
             _check(canceled, deadline)
+            operation_limits = replace(limits, max_child_file_bytes=min(limits.max_file_bytes, encoded_limit)) if encoded_limit is not None else limits
             result = run_managed(command, directory=directory, environment=environment,
-                                 deadline=deadline, canceled=canceled, limits=limits, capture_stdout=capture)
+                                 deadline=deadline, canceled=canceled, limits=operation_limits, capture_stdout=capture)
             peaks.append(result.peak_group_rss_bytes)
             return result.stdout
 
@@ -301,35 +321,50 @@ def encode_rendition(
         pcm_checksum, _ = decode_pcm(source, "wav", "source_integrity_failed")
         decoded.unlink()
 
-        execute([
-            ffmpeg, "-nostdin", "-v", "error", "-n", "-threads", "2", "-filter_threads", "2",
-            "-protocol_whitelist", "file,pipe", "-f", "wav", "-i", str(source), "-map", "0:a:0",
-            "-map_metadata", "-1", "-vn", "-c:a", "flac", "-sample_fmt", sample_fmt, *(["-bits_per_raw_sample","24"] if pcm24 else []), "-compression_level", "5",
-            "-threads", "2", "-fs", str(identity["output"]["maxSizeBytes"]), "-f", "flac", str(destination),
-        ])
-        encoded_checksum, output_size = _checksum(destination, policy["maxOutputFileBytes"], canceled, deadline)
+        if compact:
+            try:
+                render_opus(ffmpeg, source, destination, expected["sampleCount"], identity["output"]["maxSizeBytes"], execute)
+                with _readonly(destination) as (result, _):
+                    pre_skip, final_granule = read_opus_timing(result, expected["sampleCount"],
+                                                              checkpoint=lambda: _check(canceled, deadline))
+            except (ValueError, ProcessFailed) as exc:
+                raise RenditionFailure("output_invalid") from exc
+        else:
+            execute([
+                ffmpeg, "-nostdin", "-v", "error", "-n", "-threads", "2", "-filter_threads", "2",
+                "-protocol_whitelist", "file,pipe", "-f", "wav", "-i", str(source), "-map", "0:a:0",
+                "-map_metadata", "-1", "-vn", "-c:a", "flac", "-sample_fmt", sample_fmt, *(["-bits_per_raw_sample","24"] if pcm24 else []), "-compression_level", "5",
+                "-threads", "2", "-fs", str(identity["output"]["maxSizeBytes"]), "-f", "flac", str(destination),
+            ])
+        checksum_bound = min(identity["output"]["maxSizeBytes"], policy["maxOutputFileBytes"]) if compact else policy["maxOutputFileBytes"]
+        encoded_checksum, output_size = _checksum(destination, checksum_bound, canceled, deadline)
         if output_size > identity["output"]["maxSizeBytes"]:
             raise RenditionFailure("processing_limit")
-        with _readonly(destination) as (result, _):
-            if pcm24:
-                _streaminfo(result.read(42),expected["sampleCount"])
-            elif result.read(4) != b"fLaC":
-                raise RenditionFailure("output_invalid")
-        probe_audio(destination, container="flac", codec="flac", failure="output_invalid")
-        decoded_checksum, _ = decode_pcm(destination, "flac", "output_invalid")
+        if not compact:
+            with _readonly(destination) as (result, _):
+                if pcm24:
+                    _streaminfo(result.read(42),expected["sampleCount"])
+                elif result.read(4) != b"fLaC":
+                    raise RenditionFailure("output_invalid")
+            probe_audio(destination, container="flac", codec="flac", failure="output_invalid")
+            decoded_checksum, _ = decode_pcm(destination, "flac", "output_invalid")
         # The original and encoded object cannot change between validation and
         # handoff. Callback/API independently verifies its immutable object too.
         if _checksum(source, policy["maxInputFileBytes"], canceled, deadline) != (original_checksum, size):
             raise RenditionFailure("source_integrity_failed")
-        if _checksum(destination, policy["maxOutputFileBytes"], canceled, deadline) != (encoded_checksum, output_size):
+        if _checksum(destination, checksum_bound, canceled, deadline) != (encoded_checksum, output_size):
             raise RenditionFailure("output_invalid")
         _check(canceled, deadline)
-        inspection = RenditionInspection(
-            checksum_sha256=encoded_checksum, pcm_checksum_sha256=decoded_checksum, size_bytes=output_size,
-            sample_rate_hz=expected["sampleRateHz"], sample_count=expected["sampleCount"], duration_ms=expected["durationMs"],
-            bit_depth=depth, protocol_version=identity["protocolVersion"],
-            max_sampled_owned_rss_bytes=max(peaks), elapsed_ms=int((time.monotonic() - started) * 1000),
-        )
+        if compact:
+            inspection = OpusInspection(encoded_checksum, output_size, pre_skip, final_granule,
+                                        max(peaks), int((time.monotonic() - started) * 1000))
+        else:
+            inspection = RenditionInspection(
+                checksum_sha256=encoded_checksum, pcm_checksum_sha256=decoded_checksum, size_bytes=output_size,
+                sample_rate_hz=expected["sampleRateHz"], sample_count=expected["sampleCount"], duration_ms=expected["durationMs"],
+                bit_depth=depth, protocol_version=identity["protocolVersion"],
+                max_sampled_owned_rss_bytes=max(peaks), elapsed_ms=int((time.monotonic() - started) * 1000),
+            )
         inspection.metadata  # Enforce canonical output/refinement before success.
         success = True
         return inspection

@@ -146,3 +146,15 @@ def test_child_failure_is_safe_and_success_output_remains(tmp_path, capfd):
     assert "private-provider-response" not in repr(capfd.readouterr())
     run("from pathlib import Path; Path('output').write_bytes(b'valid')", tmp_path)
     assert (tmp_path / "output").read_bytes() == b"valid"
+
+
+def test_child_output_limit_permits_reading_a_larger_bounded_input(tmp_path):
+    (tmp_path / "original").write_bytes(b"x" * 8192)
+    limits = replace(ProcessLimits(), max_file_bytes=8192, max_child_file_bytes=1024)
+    result = run("import resource; from pathlib import Path; print(len(Path('original').read_bytes()), resource.getrlimit(resource.RLIMIT_FSIZE)[0])", tmp_path,
+                 capture_stdout=True, limits=limits)
+    assert result.stdout.strip() == b"8192 1024"
+    with pytest.raises((ProcessLimit, ProcessFailed)):
+        run("from pathlib import Path; Path('derivative').write_bytes(b'x'*8192)", tmp_path, limits=limits)
+    derivative = tmp_path / "derivative"
+    assert not derivative.exists() or derivative.stat().st_size <= 1024

@@ -26,7 +26,7 @@ from .audio_transfer import (
 from .managed_process import ProcessCanceled, ProcessDeadline, ProcessLimit
 from .rendition_models import (
     MAX_SIGNED_BYTES, RenditionProtocolError, RenditionReleaseUnavailable, identity_hash, parse_model,
-    timestamp_ms, validate_identity, validate_model, verify_pcm24_release, wire_bytes,
+    timestamp_ms, validate_identity, validate_model, verify_pcm24_release, verify_opus_release, wire_bytes,
 )
 from .security import (
     verify_hmac_signature, is_media_url_allowed,
@@ -102,14 +102,18 @@ def _destination(identity, runtime):
         raise RenditionJobError("RENDITION_PAYLOAD_INVALID", 400)
 
 
-def accept_rendition(raw: bytes, signature: str, timestamp: str, *, runtime: RenditionRuntime, enabled: bool = False, pcm24_enabled: bool = False) -> dict:
+def accept_rendition(raw: bytes, signature: str, timestamp: str, *, runtime: RenditionRuntime, enabled: bool = False, pcm24_enabled: bool = False, data_saving_enabled: bool = False) -> dict:
     payload = _authenticate(raw, signature, timestamp, "RenditionEnqueue", runtime)
-    if not enabled or (payload["identity"]["protocolVersion"] == "2" and not pcm24_enabled):
+    version = payload["identity"]["protocolVersion"]
+    if not enabled or (version == "2" and not pcm24_enabled) or (version == "3" and not data_saving_enabled):
         raise RenditionJobError("RENDITION_SERVICE_UNAVAILABLE", 503)
     identity = payload["identity"]
-    if identity["protocolVersion"] == "2":
+    if version in ("2", "3"):
         try:
-            verify_pcm24_release()
+            if version == "2":
+                verify_pcm24_release()
+            else:
+                verify_opus_release()
         except RenditionProtocolError:
             raise RenditionJobError("RENDITION_SERVICE_UNAVAILABLE", 503) from None
     _destination(identity, runtime)
@@ -457,7 +461,8 @@ def execute_rendition(job_id: str, *, runtime: RenditionRuntime):
                     active.check()
                     phase = active.phase = "encoding"
                     active.heartbeat()
-                    destination = media / "output.flac"
+                    compact = identity["protocolVersion"] == "3"
+                    destination = media / ("output.ogg" if compact else "output.flac")
                     inspection = runtime.encode(identity, source, destination, deadline=min(deadline, runtime.monotonic() + identity["policy"]["encodeBudgetMs"] / 1000), canceled=active.canceled)
                     active.check()
                     phase = active.phase = "uploading"
@@ -466,14 +471,15 @@ def execute_rendition(job_id: str, *, runtime: RenditionRuntime):
                     active.check()
                     output = validate_model("RenditionOutputResult", {
                         "allocationId": identity["output"]["id"], "fileKey": identity["output"]["fileKey"],
-                        "checksumSha256": inspection.checksum_sha256, "pcmChecksumSha256": inspection.pcm_checksum_sha256,
+                        "checksumSha256": inspection.checksum_sha256,
+                        **({} if compact else {"pcmChecksumSha256": inspection.pcm_checksum_sha256}),
                         "metadata": inspection.metadata}, protocol_version=identity["protocolVersion"])
                     # Full callback validation before PUT binds source PCM/timeline,
                     # allocation, size, deadline and exact selected profile.
                     preview = {"action": "callback", "identity": identity, "status": "completed", "output": output,
                         "processingTimeMs": int((runtime.monotonic() - started) * 1000 + 0.5), "finishedAt": _timestamp(runtime)}
                     validate_model("RenditionCallback", preview, protocol_version=identity["protocolVersion"])
-                    uploaded = runtime.upload(grants["output"]["url"], destination, content_type="audio/flac",
+                    uploaded = runtime.upload(grants["output"]["url"], destination, content_type=output["metadata"]["mimeType"],
                         context=TransferContext(media, min(deadline, runtime.monotonic() + (timestamp_ms(grants["output"]["expiresAt"]) - _now(runtime)) / 1000), active.canceled,
                             max_process_rss_bytes=identity["policy"]["sampledProcessGroupRssStopBytes"] // 2),
                         max_bytes=identity["output"]["maxSizeBytes"], expected_checksum_sha256=inspection.checksum_sha256)
