@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+from test_fixture_paths import CONTRACTS
 import pytest
 
 from src import demucs_runner as runner
@@ -13,7 +14,7 @@ from test_split_callbacks import ControlledRedis
 
 @pytest.fixture
 def execution(monkeypatch):
-    fixture = Path(__file__).parents[1] / "track-tree-contracts/fixtures/audio-protocol.json"
+    fixture = CONTRACTS / "fixtures/audio-protocol.json"
     cases = json.loads(fixture.read_bytes())["cases"]
     request, callback = cases[0]["payload"], cases[1]["payload"]
     released, scheduled, refreshed = [], [], []

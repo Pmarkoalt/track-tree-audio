@@ -25,8 +25,8 @@ from .audio_transfer import (
 )
 from .managed_process import ProcessCanceled, ProcessDeadline, ProcessLimit
 from .rendition_models import (
-    MAX_SIGNED_BYTES, RenditionProtocolError, identity_hash, parse_model,
-    timestamp_ms, validate_identity, validate_model, wire_bytes,
+    MAX_SIGNED_BYTES, RenditionProtocolError, RenditionReleaseUnavailable, identity_hash, parse_model,
+    timestamp_ms, validate_identity, validate_model, verify_pcm24_release, wire_bytes,
 )
 from .security import (
     verify_hmac_signature, is_media_url_allowed,
@@ -87,6 +87,8 @@ def _authenticate(raw, signature, timestamp, schema, runtime):
         raise RenditionJobError("RENDITION_SIGNATURE_INVALID", 401)
     try:
         return parse_model(schema, raw)
+    except RenditionReleaseUnavailable:
+        raise RenditionJobError("RENDITION_SERVICE_UNAVAILABLE", 503) from None
     except RenditionProtocolError:
         raise RenditionJobError("RENDITION_PAYLOAD_INVALID", 400) from None
 
@@ -100,11 +102,16 @@ def _destination(identity, runtime):
         raise RenditionJobError("RENDITION_PAYLOAD_INVALID", 400)
 
 
-def accept_rendition(raw: bytes, signature: str, timestamp: str, *, runtime: RenditionRuntime, enabled: bool = False) -> dict:
+def accept_rendition(raw: bytes, signature: str, timestamp: str, *, runtime: RenditionRuntime, enabled: bool = False, pcm24_enabled: bool = False) -> dict:
     payload = _authenticate(raw, signature, timestamp, "RenditionEnqueue", runtime)
-    if not enabled:
+    if not enabled or (payload["identity"]["protocolVersion"] == "2" and not pcm24_enabled):
         raise RenditionJobError("RENDITION_SERVICE_UNAVAILABLE", 503)
     identity = payload["identity"]
+    if identity["protocolVersion"] == "2":
+        try:
+            verify_pcm24_release()
+        except RenditionProtocolError:
+            raise RenditionJobError("RENDITION_SERVICE_UNAVAILABLE", 503) from None
     _destination(identity, runtime)
     if any(not is_media_url_allowed(payload["grants"][kind]["url"]) for kind in ("source", "output")):
         raise RenditionJobError("RENDITION_PAYLOAD_INVALID", 400)
@@ -200,10 +207,10 @@ class _ControlRetry(Exception):
     pass
 
 
-def _response(response, schema):
+def _response(response, schema, protocol_version="1"):
     if response.status_code == 200:
         try:
-            return parse_model(schema, response.body)
+            return parse_model(schema, response.body, protocol_version=protocol_version)
         except RenditionProtocolError:
             raise _ControlRetry() from None
     try:
@@ -226,7 +233,7 @@ def _control(identity, action, payload, *, runtime, run_root, deadline, canceled
             context=TransferContext(directory, deadline, canceled,
                 max_process_rss_bytes=identity["policy"]["sampledProcessGroupRssStopBytes"] // 2),
             destination_allowed=lambda candidate: runtime.control_allowed(candidate, identity["jobId"], action))
-    return _response(response, response_schema)
+    return _response(response, response_schema, identity["protocolVersion"])
 
 
 def _token(lease):
@@ -381,7 +388,7 @@ def _timestamp(runtime):
 
 
 def _persist_terminal(identity, payload, runtime, lease):
-    payload = validate_model("RenditionCallback", payload)
+    payload = validate_model("RenditionCallback", payload, protocol_version=identity["protocolVersion"])
     raw = wire_bytes(payload)
     finish = timestamp_ms(payload["finishedAt"])
     delivery_end = min(timestamp_ms(identity["deliveryDeadlineAt"]), finish + identity["policy"]["callbackPostFinishHorizonMs"])
@@ -460,12 +467,12 @@ def execute_rendition(job_id: str, *, runtime: RenditionRuntime):
                     output = validate_model("RenditionOutputResult", {
                         "allocationId": identity["output"]["id"], "fileKey": identity["output"]["fileKey"],
                         "checksumSha256": inspection.checksum_sha256, "pcmChecksumSha256": inspection.pcm_checksum_sha256,
-                        "metadata": inspection.metadata})
+                        "metadata": inspection.metadata}, protocol_version=identity["protocolVersion"])
                     # Full callback validation before PUT binds source PCM/timeline,
                     # allocation, size, deadline and exact selected profile.
                     preview = {"action": "callback", "identity": identity, "status": "completed", "output": output,
                         "processingTimeMs": int((runtime.monotonic() - started) * 1000 + 0.5), "finishedAt": _timestamp(runtime)}
-                    validate_model("RenditionCallback", preview)
+                    validate_model("RenditionCallback", preview, protocol_version=identity["protocolVersion"])
                     uploaded = runtime.upload(grants["output"]["url"], destination, content_type="audio/flac",
                         context=TransferContext(media, min(deadline, runtime.monotonic() + (timestamp_ms(grants["output"]["expiresAt"]) - _now(runtime)) / 1000), active.canceled,
                             max_process_rss_bytes=identity["policy"]["sampledProcessGroupRssStopBytes"] // 2),
@@ -531,7 +538,7 @@ def deliver_rendition(job_id: str, *, runtime: RenditionRuntime):
         raw = base64.b64decode(current["terminalBodyBase64"], validate=True)
         if hashlib.sha256(raw).hexdigest() != current["terminalSha256"]:
             raise RenditionProtocolError()
-        payload = parse_model("RenditionCallback", raw)
+        payload = parse_model("RenditionCallback", raw, protocol_version=identity["protocolVersion"])
         if payload["identity"] != identity:
             raise RenditionProtocolError()
         attempts += 1
@@ -547,7 +554,7 @@ def deliver_rendition(job_id: str, *, runtime: RenditionRuntime):
                 response = runtime.post(identity["callbackUrl"], raw, context=TransferContext(directory, deadline, threading.Event(),
                     max_process_rss_bytes=identity["policy"]["sampledProcessGroupRssStopBytes"] // 2),
                     destination_allowed=lambda candidate: runtime.control_allowed(candidate, job_id, "callback"))
-            receipt = _response(response, "RenditionCallbackReceipt")
+            receipt = _response(response, "RenditionCallbackReceipt",identity["protocolVersion"])
             if receipt["jobId"] != job_id or receipt["payloadSha256"] != current["terminalSha256"]:
                 raise _ControlRetry()
             _transition(runtime, identity, lease, statuses={"callback_pending"}, purpose="callback", changes={"status": payload["status"], "delivered": True})

@@ -5,6 +5,7 @@ import io
 import time
 from pathlib import Path
 from unittest.mock import patch
+from test_fixture_paths import CONTRACTS
 import pytest
 from fastapi.testclient import TestClient
 from src.models import SplitRequest, WebhookPayload
@@ -57,8 +58,7 @@ def test_checkpoint_rejects_substitution_before_model_deserialization(tmp_path):
 
 
 FIXTURE = (
-    Path(__file__).parents[1]
-    / "track-tree-contracts"
+    CONTRACTS
     / "fixtures"
     / "audio-protocol.json"
 )

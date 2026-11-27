@@ -6,13 +6,14 @@ import hmac
 import json
 from pathlib import Path
 
+from test_fixture_paths import CONTRACTS, WORKSPACE
 import pytest
 
 from src.security import create_hmac_signature, verify_hmac_signature
 
 
-ROOT = Path(__file__).resolve().parent.parent
-FIXTURE_PATH = ROOT / "track-tree-contracts/fixtures/rendition-protocol.json"
+ROOT = WORKSPACE
+FIXTURE_PATH = CONTRACTS / "fixtures/rendition-protocol.json"
 MANIFEST_PATH = ROOT / "docs/parallel/contracts/RND-1-v1.manifest.json"
 FIXTURE = json.loads(FIXTURE_PATH.read_bytes())
 
@@ -272,3 +273,24 @@ def test_callback_canonical_url_rejects_credentials_fragment_or_query(url):
     identity["callbackUrl"] = url
     with pytest.raises(ValueError):
         validate_identity(identity)
+
+V2 = json.loads((CONTRACTS / "fixtures/rendition-protocol-v2.json").read_bytes())
+
+@pytest.mark.parametrize("case", V2["cases"], ids=lambda c: c["name"])
+def test_pcm24_release_vectors(case):
+    from src.rendition_models import parse_model
+    name = case["schema"].replace("RenditionV2", "Rendition")
+    assert parse_model(name, case["rawBody"].encode(), protocol_version="2") == case["payload"]
+
+@pytest.mark.parametrize("case", V2["negativePayloads"], ids=lambda c: c["name"])
+def test_pcm24_rejects_mixed_release(case):
+    from src.rendition_models import validate_model
+    with pytest.raises(ValueError):
+        validate_model(case["schema"].replace("RenditionV2", "Rendition"), case["payload"], protocol_version="2")
+
+def test_pcm24_standalone_metadata_needs_trusted_expected_release():
+    from src.rendition_models import validate_model
+    meta = next(c["payload"]["output"]["metadata"] for c in V2["cases"] if c["name"] == "completed")
+    with pytest.raises(ValueError):
+        validate_model("RenditionMetadata",meta)
+    assert validate_model("RenditionMetadata",meta,protocol_version="2") == meta

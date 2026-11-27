@@ -2,6 +2,7 @@
 
 from unittest.mock import patch
 
+from test_fixture_paths import CONTRACTS
 import pytest
 
 from src.env import settings
@@ -117,7 +118,7 @@ def test_private_evidence_selector_binds_digest_without_exposing_capabilities():
     from src.rendition_models import identity_hash
     from src.rendition_service import rendition_evidence
 
-    fixture = json.loads((Path(__file__).parents[1] / "track-tree-contracts/fixtures/rendition-protocol.json").read_text())
+    fixture = json.loads((CONTRACTS / "fixtures/rendition-protocol.json").read_text())
     case = next(case for case in fixture["cases"] if case["payload"].get("action") == "callback")
     raw = case["rawBody"].encode()
     identity = case["payload"]["identity"]
@@ -156,7 +157,7 @@ def test_http_disabled_admission_and_cancel_tombstone_share_real_dispatch(tmp_pa
     from src.security import get_webhook_headers
     from test_rendition_jobs import DB
 
-    fixture = json.loads((Path(__file__).parents[1] / "track-tree-contracts/fixtures/rendition-protocol.json").read_text())
+    fixture = json.loads((CONTRACTS / "fixtures/rendition-protocol.json").read_text())
     cases = {case["name"]: case for case in fixture["cases"]}
     identity = cases["enqueue"]["payload"]["identity"]
     clock = timestamp_ms(identity["createdAt"]) / 1000 + 1

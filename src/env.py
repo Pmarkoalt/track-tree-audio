@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     audio_worker_threads: int = 2
     audio_job_retention_seconds: int = 7 * 86400
     renditions_enabled: bool = False
+    renditions_pcm24_enabled: bool = False
     rendition_api_base_url: str = ""
     rendition_work_root: str = ""
 

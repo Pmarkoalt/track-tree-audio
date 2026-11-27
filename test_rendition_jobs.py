@@ -16,6 +16,7 @@ import time
 from types import SimpleNamespace
 from uuid import uuid4
 
+from test_fixture_paths import CONTRACTS
 import pytest
 
 from src import rendition_jobs as jobs
@@ -26,7 +27,7 @@ from src.managed_process import ProcessCanceled
 from src.rendition_models import RenditionProtocolError, identity_hash, timestamp_ms, validate_identity, wire_bytes
 from src.security import create_hmac_signature
 
-FIXTURE = Path(__file__).resolve().parents[1] / "track-tree-contracts/fixtures/rendition-protocol.json"
+FIXTURE = CONTRACTS / "fixtures/rendition-protocol.json"
 
 
 class Lock:
@@ -438,3 +439,52 @@ def test_corrupt_delivery_identity_never_posts(harness):
     with pytest.raises(RenditionProtocolError):
         jobs.deliver_rendition(job_id, runtime=harness.runtime)
     assert not harness.posts and not harness.db.leases
+
+def test_pcm24_gate_and_signed_cancel_before_state(harness):
+    source = json.loads((CONTRACTS / "fixtures/rendition-protocol-v2.json").read_bytes())
+    template = next(c["payload"]["identity"] for c in source["cases"] if c["name"] == "enqueue")
+    request = deepcopy(harness.enqueue)
+    request["identity"].update(protocolVersion="2",profile=template["profile"],source=template["source"])
+    with pytest.raises(jobs.RenditionJobError) as failure:
+        jobs.accept_rendition(*signed(harness, request), runtime=harness.runtime, enabled=True)
+    assert failure.value.status_code == 503 and not harness.runtime.store.load(request["identity"]["jobId"])
+    result = jobs.accept_rendition(*signed(harness, request), runtime=harness.runtime, enabled=True, pcm24_enabled=True)
+    assert result["jobId"] == request["identity"]["jobId"]
+    canceled = jobs.cancel_rendition(*signed(harness, {"action":"cancel","identity":request["identity"]}),path_job_id=result["jobId"],runtime=harness.runtime)
+    assert canceled["status"] == "canceled"
+
+def test_pcm24_admission_rechecks_installed_artifact_after_binding_was_cached(harness,tmp_path,monkeypatch):
+    from src import rendition_models
+    source = json.loads((CONTRACTS / "fixtures/rendition-protocol-v2.json").read_bytes())
+    template = next(c["payload"]["identity"] for c in source["cases"] if c["name"] == "enqueue")
+    request = deepcopy(harness.enqueue)
+    request["identity"].update(protocolVersion="2",profile=template["profile"],source=template["source"])
+    rendition_models.validate_identity(request["identity"])
+    bad = tmp_path / "modified-schema.json"
+    bad.write_bytes(rendition_models.V2_SCHEMA_PATH.read_bytes()+b" ")
+    monkeypatch.setattr(rendition_models,"V2_SCHEMA_PATH",bad)
+    with pytest.raises(jobs.RenditionJobError) as failed:
+        jobs.accept_rendition(*signed(harness,request),runtime=harness.runtime,enabled=True,pcm24_enabled=True)
+    assert failed.value.status_code==503
+    assert not harness.db.store.rows and not harness.queued
+
+@pytest.mark.parametrize("fault", ["missing", "corrupt"])
+def test_pcm24_unavailable_cold_release_is_retryable_only_after_auth(harness,tmp_path,monkeypatch,fault):
+    from src import rendition_models
+    release = json.loads((CONTRACTS / "fixtures/rendition-protocol-v2.json").read_bytes())
+    template = next(c["payload"]["identity"] for c in release["cases"] if c["name"]=="enqueue")
+    request = deepcopy(harness.enqueue)
+    request["identity"].update(protocolVersion="2",profile=template["profile"],source=template["source"])
+    artifact = tmp_path/"installed-v2.json"
+    if fault=="corrupt": artifact.write_bytes(b"{}")
+    monkeypatch.setattr(rendition_models,"V2_SCHEMA_PATH",artifact)
+    rendition_models._definitions.cache_clear()
+    raw,signature,timestamp = signed(harness,request)
+    with pytest.raises(jobs.RenditionJobError) as unauth:
+        jobs.accept_rendition(raw,"sha256=wrong",timestamp,runtime=harness.runtime,enabled=True,pcm24_enabled=True)
+    assert unauth.value.status_code == 401
+    with pytest.raises(jobs.RenditionJobError) as unavailable:
+        jobs.accept_rendition(raw,signature,timestamp,runtime=harness.runtime,enabled=True,pcm24_enabled=True)
+    assert unavailable.value.code=="RENDITION_SERVICE_UNAVAILABLE" and unavailable.value.status_code==503
+    assert not harness.db.store.rows and not harness.queued
+    assert jobs.accept_rendition(*signed(harness,harness.enqueue),runtime=harness.runtime,enabled=True)["status"]=="accepted"

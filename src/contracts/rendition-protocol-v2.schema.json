@@ -1,0 +1,1480 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "RenditionAccepted": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "rendition"
+          ]
+        },
+        "jobId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "accepted"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "jobId",
+        "status"
+      ],
+      "additionalProperties": false
+    },
+    "RenditionCallbackReceipt": {
+      "type": "object",
+      "properties": {
+        "received": {
+          "type": "boolean",
+          "enum": [
+            true
+          ]
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "rendition"
+          ]
+        },
+        "jobId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "payloadSha256": {
+          "$ref": "#/$defs/RenditionChecksum"
+        }
+      },
+      "required": [
+        "received",
+        "kind",
+        "jobId",
+        "payloadSha256"
+      ],
+      "additionalProperties": false
+    },
+    "RenditionCancelResponse": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "rendition"
+          ]
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "cancel"
+          ]
+        },
+        "jobId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "canceled"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "action",
+        "jobId",
+        "status"
+      ],
+      "additionalProperties": false
+    },
+    "RenditionChecksum": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "RenditionControlProblem": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "minLength": 1
+            },
+            "title": {
+              "type": "string"
+            },
+            "status": {
+              "type": "number",
+              "enum": [
+                404
+              ]
+            },
+            "detail": {
+              "type": "string"
+            },
+            "requestId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "code": {
+              "type": "string",
+              "enum": [
+                "RENDITION_JOB_NOT_FOUND"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "title",
+            "status",
+            "detail",
+            "requestId",
+            "code"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "minLength": 1
+            },
+            "title": {
+              "type": "string"
+            },
+            "status": {
+              "type": "number",
+              "enum": [
+                409
+              ]
+            },
+            "detail": {
+              "type": "string"
+            },
+            "requestId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "code": {
+              "type": "string",
+              "enum": [
+                "RENDITION_CANCELED"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "title",
+            "status",
+            "detail",
+            "requestId",
+            "code"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "minLength": 1
+            },
+            "title": {
+              "type": "string"
+            },
+            "status": {
+              "type": "number",
+              "enum": [
+                409
+              ]
+            },
+            "detail": {
+              "type": "string"
+            },
+            "requestId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "code": {
+              "type": "string",
+              "enum": [
+                "RENDITION_TERMINAL"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "title",
+            "status",
+            "detail",
+            "requestId",
+            "code"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "minLength": 1
+            },
+            "title": {
+              "type": "string"
+            },
+            "status": {
+              "type": "number",
+              "enum": [
+                409
+              ]
+            },
+            "detail": {
+              "type": "string"
+            },
+            "requestId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "code": {
+              "type": "string",
+              "enum": [
+                "RENDITION_IDENTITY_CONFLICT"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "title",
+            "status",
+            "detail",
+            "requestId",
+            "code"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "minLength": 1
+            },
+            "title": {
+              "type": "string"
+            },
+            "status": {
+              "type": "number",
+              "enum": [
+                409
+              ]
+            },
+            "detail": {
+              "type": "string"
+            },
+            "requestId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "code": {
+              "type": "string",
+              "enum": [
+                "RENDITION_EXPIRED"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "title",
+            "status",
+            "detail",
+            "requestId",
+            "code"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "minLength": 1
+            },
+            "title": {
+              "type": "string"
+            },
+            "status": {
+              "type": "number",
+              "enum": [
+                409
+              ]
+            },
+            "detail": {
+              "type": "string"
+            },
+            "requestId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "code": {
+              "type": "string",
+              "enum": [
+                "RENDITION_AUTHORITY_LOST"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "title",
+            "status",
+            "detail",
+            "requestId",
+            "code"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "minLength": 1
+            },
+            "title": {
+              "type": "string"
+            },
+            "status": {
+              "type": "number",
+              "enum": [
+                409
+              ]
+            },
+            "detail": {
+              "type": "string"
+            },
+            "requestId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "code": {
+              "type": "string",
+              "enum": [
+                "RENDITION_OUTPUT_CHANGED"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "title",
+            "status",
+            "detail",
+            "requestId",
+            "code"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "minLength": 1
+            },
+            "title": {
+              "type": "string"
+            },
+            "status": {
+              "type": "number",
+              "enum": [
+                400
+              ]
+            },
+            "detail": {
+              "type": "string"
+            },
+            "requestId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "code": {
+              "type": "string",
+              "enum": [
+                "RENDITION_PAYLOAD_INVALID"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "title",
+            "status",
+            "detail",
+            "requestId",
+            "code"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "minLength": 1
+            },
+            "title": {
+              "type": "string"
+            },
+            "status": {
+              "type": "number",
+              "enum": [
+                400
+              ]
+            },
+            "detail": {
+              "type": "string"
+            },
+            "requestId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "code": {
+              "type": "string",
+              "enum": [
+                "RENDITION_OUTPUT_INVALID"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "title",
+            "status",
+            "detail",
+            "requestId",
+            "code"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "minLength": 1
+            },
+            "title": {
+              "type": "string"
+            },
+            "status": {
+              "type": "number",
+              "enum": [
+                413
+              ]
+            },
+            "detail": {
+              "type": "string"
+            },
+            "requestId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "code": {
+              "type": "string",
+              "enum": [
+                "RENDITION_BODY_TOO_LARGE"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "title",
+            "status",
+            "detail",
+            "requestId",
+            "code"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "minLength": 1
+            },
+            "title": {
+              "type": "string"
+            },
+            "status": {
+              "type": "number",
+              "enum": [
+                401
+              ]
+            },
+            "detail": {
+              "type": "string"
+            },
+            "requestId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "code": {
+              "type": "string",
+              "enum": [
+                "RENDITION_SIGNATURE_INVALID"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "title",
+            "status",
+            "detail",
+            "requestId",
+            "code"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "minLength": 1
+            },
+            "title": {
+              "type": "string"
+            },
+            "status": {
+              "type": "number",
+              "enum": [
+                503
+              ]
+            },
+            "detail": {
+              "type": "string"
+            },
+            "requestId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "code": {
+              "type": "string",
+              "enum": [
+                "RENDITION_SERVICE_UNAVAILABLE"
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "title",
+            "status",
+            "detail",
+            "requestId",
+            "code"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "RenditionControlUrl": {
+      "type": "string",
+      "format": "uri"
+    },
+    "RenditionExecutionPolicy": {
+      "type": "object",
+      "properties": {
+        "revision": {
+          "type": "number",
+          "enum": [
+            1
+          ]
+        },
+        "executionBudgetMs": {
+          "type": "number",
+          "enum": [
+            180000
+          ]
+        },
+        "downloadBudgetMs": {
+          "type": "number",
+          "enum": [
+            30000
+          ]
+        },
+        "uploadBudgetMs": {
+          "type": "number",
+          "enum": [
+            30000
+          ]
+        },
+        "encodeBudgetMs": {
+          "type": "number",
+          "enum": [
+            60000
+          ]
+        },
+        "heartbeatIntervalMs": {
+          "type": "number",
+          "enum": [
+            20000
+          ]
+        },
+        "leaseMs": {
+          "type": "number",
+          "enum": [
+            60000
+          ]
+        },
+        "maxConsecutiveControlFailures": {
+          "type": "number",
+          "enum": [
+            3
+          ]
+        },
+        "maxExecutionAttempts": {
+          "type": "number",
+          "enum": [
+            1
+          ]
+        },
+        "maxCallbackAttempts": {
+          "type": "number",
+          "enum": [
+            6
+          ]
+        },
+        "callbackBackoffMs": {
+          "type": "array",
+          "prefixItems": [
+            {
+              "type": "number",
+              "enum": [
+                1000
+              ]
+            },
+            {
+              "type": "number",
+              "enum": [
+                2000
+              ]
+            },
+            {
+              "type": "number",
+              "enum": [
+                4000
+              ]
+            },
+            {
+              "type": "number",
+              "enum": [
+                8000
+              ]
+            },
+            {
+              "type": "number",
+              "enum": [
+                16000
+              ]
+            }
+          ],
+          "minItems": 5,
+          "maxItems": 5
+        },
+        "callbackPostFinishHorizonMs": {
+          "type": "number",
+          "enum": [
+            120000
+          ]
+        },
+        "callbackCreationHorizonMs": {
+          "type": "number",
+          "enum": [
+            600000
+          ]
+        },
+        "controlBudgetMs": {
+          "type": "number",
+          "enum": [
+            10000
+          ]
+        },
+        "maxGrantLifetimeMs": {
+          "type": "number",
+          "enum": [
+            120000
+          ]
+        },
+        "maxTemporaryBytes": {
+          "type": "number",
+          "enum": [
+            268435456
+          ]
+        },
+        "maxThreads": {
+          "type": "number",
+          "enum": [
+            2
+          ]
+        },
+        "maxInputFileBytes": {
+          "type": "number",
+          "enum": [
+            67108864
+          ]
+        },
+        "maxOutputFileBytes": {
+          "type": "number",
+          "enum": [
+            67108864
+          ]
+        },
+        "maxDecodedFileBytes": {
+          "type": "number",
+          "enum": [
+            67108864
+          ]
+        },
+        "maxSignedRequestBytes": {
+          "type": "number",
+          "enum": [
+            65536
+          ]
+        },
+        "maxSignedResponseBytes": {
+          "type": "number",
+          "enum": [
+            65536
+          ]
+        },
+        "sampledProcessGroupRssStopBytes": {
+          "type": "number",
+          "enum": [
+            536870912
+          ]
+        },
+        "rssSampleIntervalMs": {
+          "type": "number",
+          "enum": [
+            100
+          ]
+        },
+        "sampledRssScope": {
+          "type": "string",
+          "enum": [
+            "executor_guardian_sampler"
+          ]
+        }
+      },
+      "required": [
+        "revision",
+        "executionBudgetMs",
+        "downloadBudgetMs",
+        "uploadBudgetMs",
+        "encodeBudgetMs",
+        "heartbeatIntervalMs",
+        "leaseMs",
+        "maxConsecutiveControlFailures",
+        "maxExecutionAttempts",
+        "maxCallbackAttempts",
+        "callbackBackoffMs",
+        "callbackPostFinishHorizonMs",
+        "callbackCreationHorizonMs",
+        "controlBudgetMs",
+        "maxGrantLifetimeMs",
+        "maxTemporaryBytes",
+        "maxThreads",
+        "maxInputFileBytes",
+        "maxOutputFileBytes",
+        "maxDecodedFileBytes",
+        "maxSignedRequestBytes",
+        "maxSignedResponseBytes",
+        "sampledProcessGroupRssStopBytes",
+        "rssSampleIntervalMs",
+        "sampledRssScope"
+      ],
+      "additionalProperties": false
+    },
+    "RenditionFailureCode": {
+      "type": "string",
+      "enum": [
+        "source_unavailable",
+        "source_integrity_failed",
+        "processing_limit",
+        "processing_failed",
+        "output_invalid",
+        "output_unavailable"
+      ]
+    },
+    "RenditionGrants": {
+      "type": "object",
+      "properties": {
+        "issuedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "source": {
+          "$ref": "#/$defs/RenditionSourceGrant"
+        },
+        "output": {
+          "$ref": "#/$defs/RenditionOutputGrant"
+        }
+      },
+      "required": [
+        "issuedAt",
+        "source",
+        "output"
+      ],
+      "additionalProperties": false
+    },
+    "RenditionHeartbeatResponse": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "rendition"
+          ]
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "heartbeat"
+          ]
+        },
+        "jobId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "active"
+          ]
+        },
+        "observedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "deadlineAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "leaseExpiresAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "kind",
+        "action",
+        "jobId",
+        "status",
+        "observedAt",
+        "deadlineAt",
+        "leaseExpiresAt"
+      ],
+      "additionalProperties": false
+    },
+    "RenditionObjectKey": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024
+    },
+    "RenditionOutputAllocation": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "fileKey": {
+          "$ref": "#/$defs/RenditionObjectKey"
+        },
+        "maxSizeBytes": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 67108864,
+          "minimum": -9007199254740991
+        }
+      },
+      "required": [
+        "id",
+        "fileKey",
+        "maxSizeBytes"
+      ],
+      "additionalProperties": false
+    },
+    "RenditionOutputGrant": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "format": "uri"
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "method": {
+          "type": "string",
+          "enum": [
+            "PUT"
+          ]
+        },
+        "headers": {
+          "type": "object",
+          "properties": {
+            "Content-Type": {
+              "type": "string",
+              "enum": [
+                "audio/flac"
+              ]
+            }
+          },
+          "required": [
+            "Content-Type"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "url",
+        "expiresAt",
+        "method",
+        "headers"
+      ],
+      "additionalProperties": false
+    },
+    "RenditionPhase": {
+      "type": "string",
+      "enum": [
+        "downloading",
+        "encoding",
+        "uploading"
+      ]
+    },
+    "RenditionSourceGrant": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "format": "uri"
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "method": {
+          "type": "string",
+          "enum": [
+            "GET"
+          ]
+        }
+      },
+      "required": [
+        "url",
+        "expiresAt",
+        "method"
+      ],
+      "additionalProperties": false
+    },
+    "RenditionV2Callback": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "callback"
+              ]
+            },
+            "identity": {
+              "$ref": "#/$defs/RenditionV2Identity"
+            },
+            "processingTimeMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "finishedAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "completed"
+              ]
+            },
+            "output": {
+              "$ref": "#/$defs/RenditionV2OutputResult"
+            }
+          },
+          "required": [
+            "action",
+            "identity",
+            "processingTimeMs",
+            "finishedAt",
+            "status",
+            "output"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "callback"
+              ]
+            },
+            "identity": {
+              "$ref": "#/$defs/RenditionV2Identity"
+            },
+            "processingTimeMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "finishedAt": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "failed"
+              ]
+            },
+            "failureCode": {
+              "$ref": "#/$defs/RenditionFailureCode"
+            }
+          },
+          "required": [
+            "action",
+            "identity",
+            "processingTimeMs",
+            "finishedAt",
+            "status",
+            "failureCode"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "RenditionV2CancelRequest": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "cancel"
+          ]
+        },
+        "identity": {
+          "$ref": "#/$defs/RenditionV2Identity"
+        }
+      },
+      "required": [
+        "action",
+        "identity"
+      ],
+      "additionalProperties": false
+    },
+    "RenditionV2Enqueue": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "enqueue"
+          ]
+        },
+        "identity": {
+          "$ref": "#/$defs/RenditionV2Identity"
+        },
+        "grants": {
+          "$ref": "#/$defs/RenditionGrants"
+        },
+        "correlationId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action",
+        "identity",
+        "grants"
+      ],
+      "additionalProperties": false
+    },
+    "RenditionV2HeartbeatRequest": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "heartbeat"
+          ]
+        },
+        "identity": {
+          "$ref": "#/$defs/RenditionV2Identity"
+        },
+        "phase": {
+          "$ref": "#/$defs/RenditionPhase"
+        }
+      },
+      "required": [
+        "action",
+        "identity",
+        "phase"
+      ],
+      "additionalProperties": false
+    },
+    "RenditionV2Identity": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "rendition"
+          ]
+        },
+        "protocolVersion": {
+          "type": "string",
+          "enum": [
+            "2"
+          ]
+        },
+        "jobId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "versionId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "source": {
+          "$ref": "#/$defs/RenditionV2Source"
+        },
+        "profile": {
+          "$ref": "#/$defs/RenditionV2ProfileReference"
+        },
+        "output": {
+          "$ref": "#/$defs/RenditionOutputAllocation"
+        },
+        "callbackUrl": {
+          "$ref": "#/$defs/RenditionControlUrl"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "deadlineAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "deliveryDeadlineAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "retainUntil": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "policy": {
+          "$ref": "#/$defs/RenditionExecutionPolicy"
+        }
+      },
+      "required": [
+        "kind",
+        "protocolVersion",
+        "jobId",
+        "versionId",
+        "source",
+        "profile",
+        "output",
+        "callbackUrl",
+        "createdAt",
+        "deadlineAt",
+        "deliveryDeadlineAt",
+        "retainUntil",
+        "policy"
+      ],
+      "additionalProperties": false
+    },
+    "RenditionV2Metadata": {
+      "type": "object",
+      "properties": {
+        "mimeType": {
+          "type": "string",
+          "enum": [
+            "audio/flac"
+          ]
+        },
+        "codec": {
+          "type": "string",
+          "enum": [
+            "flac"
+          ]
+        },
+        "sampleRateHz": {
+          "type": "number",
+          "enum": [
+            48000
+          ]
+        },
+        "channels": {
+          "type": "number",
+          "enum": [
+            2
+          ]
+        },
+        "bitDepth": {
+          "type": "number",
+          "enum": [
+            24
+          ]
+        },
+        "sampleCount": {
+          "type": "integer",
+          "minimum": 288000,
+          "maximum": 8640000
+        },
+        "durationMs": {
+          "type": "integer",
+          "minimum": 6000,
+          "maximum": 180000
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 67108864,
+          "minimum": -9007199254740991
+        }
+      },
+      "required": [
+        "mimeType",
+        "codec",
+        "sampleRateHz",
+        "channels",
+        "bitDepth",
+        "sampleCount",
+        "durationMs",
+        "sizeBytes"
+      ],
+      "additionalProperties": false
+    },
+    "RenditionV2OutputResult": {
+      "type": "object",
+      "properties": {
+        "allocationId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "fileKey": {
+          "$ref": "#/$defs/RenditionObjectKey"
+        },
+        "checksumSha256": {
+          "$ref": "#/$defs/RenditionChecksum"
+        },
+        "pcmChecksumSha256": {
+          "$ref": "#/$defs/RenditionChecksum"
+        },
+        "metadata": {
+          "$ref": "#/$defs/RenditionV2Metadata"
+        }
+      },
+      "required": [
+        "allocationId",
+        "fileKey",
+        "checksumSha256",
+        "pcmChecksumSha256",
+        "metadata"
+      ],
+      "additionalProperties": false
+    },
+    "RenditionV2ProfileReference": {
+      "type": "object",
+      "properties": {
+        "catalogRevision": {
+          "type": "string",
+          "enum": [
+            "rnd-2-flac-pcm24-v1"
+          ]
+        },
+        "id": {
+          "type": "string",
+          "enum": [
+            "flac-stereo-pcm24"
+          ]
+        },
+        "revision": {
+          "type": "number",
+          "enum": [
+            1
+          ]
+        }
+      },
+      "required": [
+        "catalogRevision",
+        "id",
+        "revision"
+      ],
+      "additionalProperties": false
+    },
+    "RenditionV2RefreshRequest": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "refresh"
+          ]
+        },
+        "identity": {
+          "$ref": "#/$defs/RenditionV2Identity"
+        }
+      },
+      "required": [
+        "action",
+        "identity"
+      ],
+      "additionalProperties": false
+    },
+    "RenditionV2RefreshResponse": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "refresh"
+          ]
+        },
+        "identity": {
+          "$ref": "#/$defs/RenditionV2Identity"
+        },
+        "grants": {
+          "$ref": "#/$defs/RenditionGrants"
+        }
+      },
+      "required": [
+        "action",
+        "identity",
+        "grants"
+      ],
+      "additionalProperties": false
+    },
+    "RenditionV2Source": {
+      "type": "object",
+      "properties": {
+        "checksumSha256": {
+          "$ref": "#/$defs/RenditionChecksum"
+        },
+        "pcmChecksumSha256": {
+          "$ref": "#/$defs/RenditionChecksum"
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 67108864,
+          "minimum": -9007199254740991
+        },
+        "mimeType": {
+          "type": "string",
+          "enum": [
+            "audio/wav"
+          ]
+        },
+        "codec": {
+          "type": "string",
+          "enum": [
+            "pcm_s24le"
+          ]
+        },
+        "sampleRateHz": {
+          "type": "number",
+          "enum": [
+            48000
+          ]
+        },
+        "channels": {
+          "type": "number",
+          "enum": [
+            2
+          ]
+        },
+        "bitDepth": {
+          "type": "number",
+          "enum": [
+            24
+          ]
+        },
+        "sampleCount": {
+          "type": "integer",
+          "minimum": 288000,
+          "maximum": 8640000
+        },
+        "durationMs": {
+          "type": "integer",
+          "minimum": 6000,
+          "maximum": 180000
+        }
+      },
+      "required": [
+        "checksumSha256",
+        "pcmChecksumSha256",
+        "sizeBytes",
+        "mimeType",
+        "codec",
+        "sampleRateHz",
+        "channels",
+        "bitDepth",
+        "sampleCount",
+        "durationMs"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/RenditionV2Enqueue"
+    },
+    {
+      "$ref": "#/$defs/RenditionAccepted"
+    },
+    {
+      "$ref": "#/$defs/RenditionV2RefreshRequest"
+    },
+    {
+      "$ref": "#/$defs/RenditionV2RefreshResponse"
+    },
+    {
+      "$ref": "#/$defs/RenditionV2HeartbeatRequest"
+    },
+    {
+      "$ref": "#/$defs/RenditionHeartbeatResponse"
+    },
+    {
+      "$ref": "#/$defs/RenditionV2CancelRequest"
+    },
+    {
+      "$ref": "#/$defs/RenditionCancelResponse"
+    },
+    {
+      "$ref": "#/$defs/RenditionV2Callback"
+    },
+    {
+      "$ref": "#/$defs/RenditionCallbackReceipt"
+    },
+    {
+      "$ref": "#/$defs/RenditionControlProblem"
+    }
+  ]
+}

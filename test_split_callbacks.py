@@ -9,6 +9,7 @@ import threading
 from types import SimpleNamespace
 from uuid import uuid4
 
+from test_fixture_paths import CONTRACTS
 import pytest
 
 from src import demucs_runner as runner
@@ -71,7 +72,7 @@ class ControlledRedis:
 
 @pytest.fixture
 def delivery(monkeypatch):
-    fixture = Path(__file__).parents[1] / "track-tree-contracts/fixtures/audio-protocol.json"
+    fixture = CONTRACTS / "fixtures/audio-protocol.json"
     cases = json.loads(fixture.read_bytes())["cases"]
     request, payload = cases[0]["payload"], cases[1]["payload"]
     db = ControlledRedis()

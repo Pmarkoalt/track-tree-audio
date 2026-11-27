@@ -53,7 +53,7 @@ def rendition_evidence(job_id: str) -> dict:
         raw = base64.b64decode(current["terminalBodyBase64"], validate=True)
         if len(raw) > 65536 or hashlib.sha256(raw).hexdigest() != digest:
             raise ValueError("Rendition evidence digest is invalid")
-        terminal = parse_model("RenditionCallback", raw)
+        terminal = parse_model("RenditionCallback", raw, protocol_version=identity["protocolVersion"])
         if terminal["identity"] != identity:
             raise ValueError("Rendition evidence identity is invalid")
         terminal_status = terminal["status"]

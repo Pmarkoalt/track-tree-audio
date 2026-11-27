@@ -19,6 +19,7 @@ import threading
 import time
 import wave
 
+from test_fixture_paths import CONTRACTS
 import pytest
 
 
@@ -341,7 +342,7 @@ def _frozen_runner_identity(source=None):
     from copy import deepcopy
     from datetime import datetime, timedelta, timezone
     from src.rendition_models import rounded_duration_ms
-    fixture = json.loads((Path(__file__).parent.parent / "track-tree-contracts/fixtures/rendition-protocol.json").read_text())
+    fixture = json.loads((CONTRACTS / "fixtures/rendition-protocol.json").read_text())
     identity = deepcopy(next(case["payload"]["identity"] for case in fixture["cases"] if case["name"] == "enqueue"))
     now = datetime.now(timezone.utc).replace(microsecond=0)
     for key, seconds in (("createdAt", 0), ("deadlineAt", 180), ("deliveryDeadlineAt", 600), ("retainUntil", 180 + 86400)):
@@ -428,3 +429,53 @@ def test_runner_reserves_half_the_signed_job_memory_for_concurrent_control(tmp_p
     assert launch.call_args.kwargs["limits"].max_rss_bytes == 256 * 1024 * 1024
     assert checksum(source) == original
     assert sorted(path.name for path in tmp_path.iterdir()) == ["source.wav"]
+
+def test_pcm24_native_low_bits_and_exact_half_millisecond(tmp_path, monkeypatch):
+    from src.rendition_runner import encode_rendition
+    from src.env import settings
+    for tool in ("ffmpeg","ffprobe"):
+        monkeypatch.setattr(settings, tool+"_path", shutil.which(tool))
+    frames = 384120
+    pcm = bytearray(b"\x01\x12\x34\xfe\x12\x34" * frames)
+    pcm[:6] = b"\x00\x00\x80\xff\xff\x7f"
+    pcm[-6:] = b"\xff\xff\xff\x01\x00\x00"
+    source = tmp_path / "source.wav"
+    with wave.open(str(source),"wb") as wav:
+        wav.setparams((2,3,48000,frames,"NONE","not compressed"))
+        wav.writeframes(pcm)
+    identity = _frozen_runner_identity()
+    v2 = json.loads((CONTRACTS / "fixtures/rendition-protocol-v2.json").read_bytes())
+    template = next(c["payload"]["identity"] for c in v2["cases"] if c["name"] == "enqueue")
+    identity.update(protocolVersion="2",profile=template["profile"],source={**template["source"],
+        "checksumSha256":checksum(source),"pcmChecksumSha256":hashlib.sha256(pcm).hexdigest(),"sizeBytes":source.stat().st_size,
+        "sampleCount":frames,"durationMs":8003})
+    dest = tmp_path/"output.flac"
+    result = encode_rendition(identity,source,dest,deadline=time.monotonic()+60,canceled=threading.Event())
+    assert result.metadata["bitDepth"] == 24 and result.metadata["durationMs"] == 8003
+    assert result.pcm_checksum_sha256 == hashlib.sha256(pcm).hexdigest()
+    assert subprocess.check_output([settings.ffmpeg_path,"-v","error","-i",str(dest),"-c:a","pcm_s24le","-f","s24le","-"]) == pcm
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["output.flac","source.wav"]
+
+@pytest.mark.parametrize("fault",["format","length","bad-digest","extra-chunk"])
+def test_pcm24_worker_rejects_unverified_source_before_encoding(tmp_path,fault):
+    from src.rendition_runner import encode_rendition, RenditionFailure
+    from unittest.mock import patch
+    frames = 288000
+    pcm = bytes(frames*6)
+    data = bytearray(b"RIFF" + struct.pack("<I",36+len(pcm)) + b"WAVEfmt " + struct.pack("<IHHIIHH",16,1,2,48000,288000,6,24)
+                     + b"data" + struct.pack("<I",len(pcm)) + pcm)
+    if fault=="format":data[20]=3
+    if fault=="length":data[4]=0
+    if fault=="extra-chunk":
+        data.extend(b"LIST"+bytes(4))
+        struct.pack_into("<I",data,4,len(data)-8)
+    source=tmp_path/"source.wav";source.write_bytes(data)
+    identity=_frozen_runner_identity()
+    template = next(c["payload"]["identity"] for c in json.loads((CONTRACTS/"fixtures/rendition-protocol-v2.json").read_bytes())["cases"] if c["name"]=="enqueue")
+    identity.update(protocolVersion="2",profile=template["profile"],source={**template["source"],"sampleCount":frames,"durationMs":6000,
+        "sizeBytes":len(data),"checksumSha256":checksum(source),"pcmChecksumSha256":"0"*64 if fault=="bad-digest" else hashlib.sha256(pcm).hexdigest()})
+    with patch("src.rendition_runner.run_managed") as launch:
+        with pytest.raises(RenditionFailure,match="source_integrity_failed"):
+            encode_rendition(identity,source,tmp_path/"out.flac",deadline=time.monotonic()+60,canceled=threading.Event())
+        launch.assert_not_called()
+    assert list(tmp_path.iterdir()) == [source]

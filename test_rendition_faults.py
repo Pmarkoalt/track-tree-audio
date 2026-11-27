@@ -18,6 +18,7 @@ from unittest.mock import Mock
 from types import SimpleNamespace
 import wave
 
+from test_fixture_paths import CONTRACTS
 import pytest
 
 from src.env import settings
@@ -27,7 +28,7 @@ from src.audio_transfer import TransferError, TransferResult
 from src.security import create_hmac_signature
 
 
-FIXTURE = json.loads((Path(__file__).resolve().parent.parent / "track-tree-contracts/fixtures/rendition-protocol.json").read_bytes())
+FIXTURE = json.loads((CONTRACTS / "fixtures/rendition-protocol.json").read_bytes())
 
 
 def _fresh_identity():

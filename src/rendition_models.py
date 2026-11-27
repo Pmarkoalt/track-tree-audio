@@ -11,6 +11,8 @@ from functools import lru_cache
 import hashlib
 import json
 import math
+import os
+import stat
 from pathlib import Path
 import re
 from typing import Any
@@ -19,6 +21,8 @@ from urllib.parse import urlsplit
 RELEASE_ID = "RND-1-v1"
 SCHEMA_SHA256 = "e5f8fe8784572caefda8c83deb2262004f0fc172d21f011260a2ad061561e408"
 SCHEMA_PATH = Path(__file__).with_name("contracts") / "rendition-protocol.schema.json"
+V2_SCHEMA_PATH = SCHEMA_PATH.with_name("rendition-protocol-v2.schema.json")
+V2_SCHEMA_SHA256 = "c7cef3481c34877f824422c9f9ccf9e5ea5ec72805ce4d84e5023957528a32fc"
 MAX_SIGNED_BYTES = 65536
 _UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _DATE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?Z$", re.ASCII)
@@ -27,6 +31,10 @@ _DATE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d
 class RenditionProtocolError(ValueError):
     def __init__(self):
         super().__init__("Invalid rendition contract")
+
+
+class RenditionReleaseUnavailable(RenditionProtocolError):
+    """Trusted installed release bytes are unavailable or differ from the pin."""
 
 
 def _require(condition):
@@ -50,15 +58,29 @@ def timestamp_ms(value: str) -> int:
     return ((days * 24 + hour) * 3600 + minute * 60 + second) * 1000 + int(fraction)
 
 
-@lru_cache(maxsize=1)
-def _definitions():
+def _artifact(version):
+    _require(version in ("1", "2"))
+    path, pin = (SCHEMA_PATH, SCHEMA_SHA256) if version == "1" else (V2_SCHEMA_PATH, V2_SCHEMA_SHA256)
     try:
-        _require(not SCHEMA_PATH.is_symlink() and SCHEMA_PATH.stat().st_size <= 1024 * 1024)
-        raw = SCHEMA_PATH.read_bytes()
-        _require(hashlib.sha256(raw).hexdigest() == SCHEMA_SHA256)
-        return json.loads(raw)["$defs"]
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
+            info = os.fstat(source.fileno())
+            _require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= 1024 * 1024)
+            raw = source.read(1024 * 1024 + 1)
+            _require(hashlib.sha256(raw).hexdigest() == pin)
+            return raw
     except Exception:
+        if version == "2":
+            raise RenditionReleaseUnavailable() from None
         raise RenditionProtocolError() from None
+
+
+def verify_pcm24_release():
+    _artifact("2")
+
+
+@lru_cache(maxsize=2)
+def _definitions(version="1"):
+    return json.loads(_artifact(version))["$defs"]
 
 
 def _type(value, kind):
@@ -84,16 +106,16 @@ def _http_url(value: str, *, control=False):
         raise RenditionProtocolError() from None
 
 
-def _schema(value, schema, depth=0):
+def _schema(value, schema, definitions, depth=0):
     _require(depth <= 48)
     if "$ref" in schema:
-        return _schema(value, _definitions()[schema["$ref"].removeprefix("#/$defs/")], depth + 1)
+        return _schema(value, definitions[schema["$ref"].removeprefix("#/$defs/")], definitions, depth + 1)
     for union in ("oneOf", "anyOf"):
         if union in schema:
             accepted = []
             for option in schema[union]:
                 try:
-                    accepted.append(_schema(value, option, depth + 1))
+                    accepted.append(_schema(value, option, definitions, depth + 1))
                 except RenditionProtocolError:
                     pass
             _require(len(accepted) == 1 if union == "oneOf" else bool(accepted))
@@ -131,14 +153,14 @@ def _schema(value, schema, depth=0):
             # Canonical z.tuple is exact length; its generated JSONschema omits
             # min/maxItems, so preserve this Zod constraint explicitly.
             _require(len(value) == len(schema["prefixItems"]))
-            value = [_schema(item, child, depth + 1) for item, child in zip(value, schema["prefixItems"])]
+            value = [_schema(item, child, definitions, depth + 1) for item, child in zip(value, schema["prefixItems"])]
         elif "items" in schema:
-            value = [_schema(item, schema["items"], depth + 1) for item in value]
+            value = [_schema(item, schema["items"], definitions, depth + 1) for item in value]
     elif isinstance(value, dict):
         properties = schema.get("properties", {})
         _require(all(key in value for key in schema.get("required", [])))
         _require(schema.get("additionalProperties") is not False or not (set(value) - set(properties)))
-        value = {key: _schema(item, properties[key], depth + 1) if key in properties else item for key, item in value.items()}
+        value = {key: _schema(item, properties[key], definitions, depth + 1) if key in properties else item for key, item in value.items()}
     return value
 
 
@@ -160,10 +182,10 @@ def rounded_duration_ms(frames: int, rate: int) -> int:
     return integer + (1 if value - integer >= 0.5 else 0)
 
 
-def _invariants(value):
+def _invariants(value, version="1"):
     if isinstance(value, list):
         for item in value:
-            _invariants(item)
+            _invariants(item, version)
         return
     if not isinstance(value, dict):
         return
@@ -173,9 +195,15 @@ def _invariants(value):
             _require(re.search(r"[\\\x00-\x1f\x7f]", item) is None)
         if key == "callbackUrl":
             _http_url(item, control=True)
-        _invariants(item)
+        _invariants(item, version)
     if "sampleCount" in value and "durationMs" in value and "sampleRateHz" in value:
-        _timeline(value)
+        if version == "2":
+            frames = value["sampleCount"]
+            _require(value["durationMs"] == (frames + 24) // 48 and 288000 <= frames <= 8640000)
+            if value.get("codec") == "pcm_s24le":
+                _require(44 <= value["sizeBytes"] - frames * 6 <= 65536)
+        else:
+            _timeline(value)
         if value.get("codec") == "pcm_s16le":
             _require(value["sizeBytes"] >= value["sampleCount"] * 4 + 44)
     if value.get("mode") == "identity" and "sourceSampleCount" in value:
@@ -198,6 +226,9 @@ def _invariants(value):
     if value.get("action") == "callback":
         identity = value["identity"]
         _require(timestamp_ms(value["finishedAt"]) >= timestamp_ms(identity["createdAt"]))
+        if version == "2":
+            elapsed = timestamp_ms(value["finishedAt"]) - timestamp_ms(identity["createdAt"])
+            _require(value["processingTimeMs"] <= elapsed + 1)
         if value["status"] == "completed":
             source, output = identity["source"], value["output"]
             _require(value["processingTimeMs"] <= identity["policy"]["executionBudgetMs"])
@@ -230,25 +261,37 @@ def _invariants(value):
                 _require(latest is not None and item["jobId"] == latest["id"] and item["status"] == latest["status"])
 
 
-def validate_model(name: str, value: Any) -> Any:
+def validate_model(name: str, value: Any, *, protocol_version=None) -> Any:
     try:
-        _require(isinstance(name, str) and name.startswith("Rendition") and name in _definitions())
-        value = _schema(value, _definitions()[name])
-        _invariants(value)
+        _require(isinstance(name, str) and name.startswith("Rendition"))
+        if protocol_version is None:
+            identity = value if name == "RenditionIdentity" else value.get("identity", {}) if isinstance(value, dict) else {}
+            protocol_version = identity.get("protocolVersion", "1") if isinstance(identity, dict) else "1"
+        definitions = _definitions(protocol_version)
+        selected = "RenditionV2" + name[len("Rendition"):] if protocol_version == "2" else name
+        if selected not in definitions:
+            selected = name
+        _require(selected in definitions)
+        value = _schema(value, definitions[selected], definitions)
+        _invariants(value, protocol_version)
         if name == "RenditionControlUrl":
             _http_url(value, control=True)
         if name == "RenditionObjectKey":
             _invariants({"fileKey": value})
         return value
+    except RenditionReleaseUnavailable:
+        raise
     except Exception:
         raise RenditionProtocolError() from None
 
 
-def parse_model(name: str, raw_body: bytes) -> dict:
+def parse_model(name: str, raw_body: bytes, *, protocol_version=None) -> dict:
     try:
         _require(isinstance(raw_body, bytes) and len(raw_body) <= MAX_SIGNED_BYTES)
         value = json.loads(raw_body.decode("utf-8"), parse_constant=lambda _: (_ for _ in ()).throw(RenditionProtocolError()))
-        return validate_model(name, value)
+        return validate_model(name, value, protocol_version=protocol_version)
+    except RenditionReleaseUnavailable:
+        raise
     except Exception:
         raise RenditionProtocolError() from None
 
