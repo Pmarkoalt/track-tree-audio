@@ -277,9 +277,11 @@ def test_callback_canonical_url_rejects_credentials_fragment_or_query(url):
 V2 = json.loads((CONTRACTS / "fixtures/rendition-protocol-v2.json").read_bytes())
 
 V3 = json.loads((CONTRACTS / "fixtures/rendition-protocol-v3.json").read_bytes())
+V4 = json.loads((CONTRACTS / "fixtures/rendition-protocol-v4.json").read_bytes())
+
 def rendition_vectors(group):
     return [pytest.param(version, case, id=f"v{version}-{case['name']}")
-            for version, release in [("2", V2), ("3", V3)] for case in release[group]]
+            for version, release in [("2", V2), ("3", V3), ("4", V4)] for case in release[group]]
 
 
 @pytest.mark.parametrize("version,case", rendition_vectors("cases"))

@@ -19,7 +19,10 @@ import sys
 import threading
 import time
 
-from .process_guard import SupervisorContext, SupervisorReceiptError, _CONTROL_NAMES, kill_owned_group
+from .process_guard import (
+    SupervisorContext, SupervisorReceiptError, _CONTROL_NAMES, kill_owned_group,
+    STUDIO_SOURCE_BYTES, STUDIO_DECODED_BYTES, STUDIO_WRITE_LIMITS,
+)
 
 
 class ProcessCanceled(Exception):
@@ -48,6 +51,8 @@ class ProcessLimits:
     poll_interval_seconds: float = 0.1
     # RLIMIT_FSIZE may constrain new output more tightly than the existing source.
     max_child_file_bytes: int | None = None
+    studio_workspace: bool = False
+    studio_write_role: str | None = None
 
 
 @dataclass(frozen=True)
@@ -70,6 +75,8 @@ _MAX_GATE_BYTES = 65536
 
 
 def _validate_limits(limits: ProcessLimits) -> None:
+    if limits.studio_write_role not in (None, "source", "decoded") or (limits.studio_write_role and not limits.studio_workspace):
+        raise ValueError("Invalid Studio file role")
     for value, ceiling in (
         (limits.max_file_bytes, 64 * 1024 * 1024),
         (limits.max_scratch_bytes, 256 * 1024 * 1024),
@@ -108,8 +115,14 @@ def _tree(directory: Path, limits: ProcessLimits) -> tuple[set[Path], int]:
                     pending.append(path)
                 elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
                     total += info.st_size
-                    maximum = max(maximum, info.st_size)
-                    if info.st_size > limits.max_file_bytes or total > limits.max_scratch_bytes:
+                    file_limit = limits.max_file_bytes
+                    if limits.studio_workspace and path == directory / "source.wav":
+                        file_limit = STUDIO_SOURCE_BYTES
+                    elif limits.studio_workspace and path == directory / ".rendition-decoded.pcm":
+                        file_limit = STUDIO_DECODED_BYTES
+                    else:
+                        maximum = max(maximum, info.st_size)
+                    if info.st_size > file_limit or total > limits.max_scratch_bytes:
                         raise ProcessLimit("Managed scratch byte limit exceeded")
                 else:
                     raise ProcessLimit("Managed scratch allocation is invalid")
@@ -265,8 +278,12 @@ def run_managed(
     media_id = context.new_id("audio-media") if context else None
     if context:
         environment = context.child_environment(environment, media_id)
+    child_limit = (limits.max_child_file_bytes or limits.max_file_bytes) if limits else None
+    studio_role = limits.studio_write_role if limits else None
+    if studio_role:
+        child_limit = STUDIO_WRITE_LIMITS[studio_role]
     payload = json.dumps({"command": list(command), "environment": environment,
-                          "maxFileBytes": (limits.max_child_file_bytes or limits.max_file_bytes) if limits else None}).encode()
+                          "maxFileBytes": child_limit, "studioRole": studio_role}).encode()
     if len(payload) > _MAX_GATE_BYTES:
         raise ValueError("Managed command descriptor is too large")
     helper_environment = {"PATH": os.defpath, "PYTHONNOUSERSITE": "1"}

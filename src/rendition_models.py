@@ -25,6 +25,8 @@ V2_SCHEMA_PATH = SCHEMA_PATH.with_name("rendition-protocol-v2.schema.json")
 V2_SCHEMA_SHA256 = "c7cef3481c34877f824422c9f9ccf9e5ea5ec72805ce4d84e5023957528a32fc"
 V3_SCHEMA_PATH = SCHEMA_PATH.with_name("rendition-protocol-v3.schema.json")
 V3_SCHEMA_SHA256 = "dae87c91a7dd725447a1a0e67ae42abbe144d4316fed17dbcd5f89df3bcf3fc6"
+V4_SCHEMA_PATH = SCHEMA_PATH.with_name("rendition-protocol-v4.schema.json")
+V4_SCHEMA_SHA256 = "8d3f656014be930f637a922d5b60a27f81717f638b3ede6469c078d62caed317"
 MAX_SIGNED_BYTES = 65536
 _UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _DATE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?Z$", re.ASCII)
@@ -62,7 +64,7 @@ def timestamp_ms(value: str) -> int:
 
 def _artifact(version):
     releases = {"1": (SCHEMA_PATH, SCHEMA_SHA256), "2": (V2_SCHEMA_PATH, V2_SCHEMA_SHA256),
-                "3": (V3_SCHEMA_PATH, V3_SCHEMA_SHA256)}
+                "3": (V3_SCHEMA_PATH, V3_SCHEMA_SHA256), "4": (V4_SCHEMA_PATH, V4_SCHEMA_SHA256)}
     _require(version in releases)
     path, pin = releases[version]
     try:
@@ -73,7 +75,7 @@ def _artifact(version):
             _require(hashlib.sha256(raw).hexdigest() == pin)
             return raw
     except Exception:
-        if version in ("2", "3"):
+        if version in ("2", "3", "4"):
             raise RenditionReleaseUnavailable() from None
         raise RenditionProtocolError() from None
 
@@ -82,11 +84,11 @@ def verify_pcm24_release():
     _artifact("2")
 
 
-def verify_opus_release():
-    _artifact("3")
+def verify_opus_release(version="3"):
+    _artifact(version)
 
 
-@lru_cache(maxsize=3)
+@lru_cache(maxsize=4)
 def _definitions(version="1"):
     return json.loads(_artifact(version))["$defs"]
 
@@ -205,9 +207,9 @@ def _invariants(value, version="1"):
             _http_url(item, control=True)
         _invariants(item, version)
     if "sampleCount" in value and "durationMs" in value and "sampleRateHz" in value:
-        if version in ("2", "3"):
+        if version in ("2", "3", "4"):
             frames = value["sampleCount"]
-            _require(value["durationMs"] == (frames + 24) // 48 and 288000 <= frames <= 8640000)
+            _require(value["durationMs"] == (frames + 24) // 48 and 288000 <= frames <= (14400000 if version == "4" else 8640000))
             if value.get("codec") == "pcm_s24le":
                 _require(44 <= value["sizeBytes"] - frames * 6 <= 65536)
         else:
@@ -234,7 +236,7 @@ def _invariants(value, version="1"):
     if value.get("action") == "callback":
         identity = value["identity"]
         _require(timestamp_ms(value["finishedAt"]) >= timestamp_ms(identity["createdAt"]))
-        if version in ("2", "3"):
+        if version in ("2", "3", "4"):
             elapsed = timestamp_ms(value["finishedAt"]) - timestamp_ms(identity["createdAt"])
             _require(value["processingTimeMs"] <= elapsed + 1)
         if value["status"] == "completed":
@@ -243,7 +245,7 @@ def _invariants(value, version="1"):
             _require(timestamp_ms(value["finishedAt"]) <= timestamp_ms(identity["deadlineAt"]))
             _require(output["allocationId"] == identity["output"]["id"] and output["fileKey"] == identity["output"]["fileKey"])
             _require(output["metadata"]["sizeBytes"] <= identity["output"]["maxSizeBytes"])
-            if version == "3":
+            if version in ("3", "4"):
                 _require(output["metadata"]["finalGranulePosition"] - output["metadata"]["preSkipFrames"] == source["sampleCount"])
             else:
                 _require(output["pcmChecksumSha256"] == source["pcmChecksumSha256"])
@@ -279,7 +281,7 @@ def validate_model(name: str, value: Any, *, protocol_version=None) -> Any:
             identity = value if name == "RenditionIdentity" else value.get("identity", {}) if isinstance(value, dict) else {}
             protocol_version = identity.get("protocolVersion", "1") if isinstance(identity, dict) else "1"
         definitions = _definitions(protocol_version)
-        selected = f"RenditionV{protocol_version}" + name[len("Rendition"):] if protocol_version in ("2", "3") else name
+        selected = f"RenditionV{protocol_version}" + name[len("Rendition"):] if protocol_version in ("2", "3", "4") else name
         if protocol_version == "3" and name == "RenditionSource":
             selected = "RenditionV2Source"  # The compact profile reuses the PCM24 source binding.
         if selected not in definitions:

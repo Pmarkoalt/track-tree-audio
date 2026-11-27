@@ -175,6 +175,7 @@ async def _rendition_request(request: Request, path_job_id: str | None = None):
                 body, signature, timestamp,
                 runtime=rendition_runtime(), enabled=settings.renditions_enabled, pcm24_enabled=settings.renditions_pcm24_enabled,
                 data_saving_enabled=settings.renditions_data_saving_enabled,
+                studio_data_saving_enabled=settings.renditions_studio_data_saving_enabled,
             )
             return JSONResponse(result, status_code=202)
         result = cancel_rendition(

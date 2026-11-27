@@ -24,6 +24,7 @@ from .security import (
     is_webhook_url_allowed,
 )
 from .env import settings
+from .process_guard import STUDIO_SOURCE_BYTES, STUDIO_OUTPUT_BYTES
 
 MAX_MEDIA_BYTES = 64 * 1024 * 1024
 MAX_CONTROL_BYTES = 65536
@@ -66,6 +67,7 @@ class TransferContext:
     deadline_monotonic: float
     canceled: threading.Event = field(repr=False)
     max_process_rss_bytes: int = 512 * 1024 * 1024
+    studio_media_role: str | None = None
 
 
 @dataclass(frozen=True)
@@ -178,6 +180,7 @@ def _run_child(spec_path: Path, *, directory: Path, context: TransferContext, de
     # Imported lazily: lightweight policy/unit inspection does not start a process.
     from .managed_process import ProcessLimits, run_managed
 
+    studio_workspace = context.studio_media_role in ("source", "output")
     run_managed(
         [sys.executable, "-m", "src.transfer_process", str(spec_path)],
         # Account for all job scratch, including the media allocation outside
@@ -190,7 +193,11 @@ def _run_child(spec_path: Path, *, directory: Path, context: TransferContext, de
         },
         deadline=deadline,
         canceled=context.canceled,
-        limits=ProcessLimits(max_rss_bytes=context.max_process_rss_bytes),
+        limits=ProcessLimits(
+            max_rss_bytes=context.max_process_rss_bytes, studio_workspace=studio_workspace,
+            studio_write_role="source" if context.studio_media_role == "source" else None,
+            max_file_bytes=STUDIO_OUTPUT_BYTES if studio_workspace else MAX_MEDIA_BYTES,
+        ),
     )
 
 
@@ -259,16 +266,20 @@ def _execute(spec: dict, *, root: Path, context: TransferContext, deadline: floa
 
 @_safe_errors
 def download_media(url: str, destination: Path, *, context: TransferContext, max_bytes: int = MAX_MEDIA_BYTES) -> TransferResult:
-    maximum = _limit(max_bytes, MAX_MEDIA_BYTES)
+    if context.studio_media_role not in (None, "source"):
+        raise TransferError("invalid_allocation")
+    maximum = _limit(max_bytes, STUDIO_SOURCE_BYTES if context.studio_media_role == "source" else MAX_MEDIA_BYTES)
     root, deadline = _context(context, MEDIA_SECONDS)
     _allowed(url, is_media_url_allowed)
     target = _private_path(destination, root, existing=False, root_alias=context.work_directory)
+    if context.studio_media_role == "source" and target != root / "source.wav":
+        raise TransferError("invalid_allocation")
     identity = None
     try:
         descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         os.close(descriptor)
         identity = _identity(target)
-        result = _execute({"operation": "download", "url": url, "path": str(target),
+        result = _execute({"operation": "studio_download" if context.studio_media_role == "source" else "download", "url": url, "path": str(target),
                            "fileIdentity": identity, "headers": {"Accept-Encoding": "identity"},
                            "maxBytes": maximum, "deadline": deadline},
                           root=root, context=context, deadline=deadline)
@@ -288,7 +299,9 @@ def download_media(url: str, destination: Path, *, context: TransferContext, max
 
 @_safe_errors
 def upload_media(url: str, source: Path, *, content_type: str, context: TransferContext, max_bytes: int = MAX_MEDIA_BYTES, expected_checksum_sha256: str | None = None) -> TransferResult:
-    maximum = _limit(max_bytes, MAX_MEDIA_BYTES)
+    if context.studio_media_role not in (None, "output"):
+        raise TransferError("invalid_allocation")
+    maximum = _limit(max_bytes, STUDIO_OUTPUT_BYTES if context.studio_media_role == "output" else MAX_MEDIA_BYTES)
     root, deadline = _context(context, MEDIA_SECONDS)
     _allowed(url, is_media_url_allowed)
     path = _private_path(source, root, existing=True, root_alias=context.work_directory)

@@ -102,18 +102,18 @@ def _destination(identity, runtime):
         raise RenditionJobError("RENDITION_PAYLOAD_INVALID", 400)
 
 
-def accept_rendition(raw: bytes, signature: str, timestamp: str, *, runtime: RenditionRuntime, enabled: bool = False, pcm24_enabled: bool = False, data_saving_enabled: bool = False) -> dict:
+def accept_rendition(raw: bytes, signature: str, timestamp: str, *, runtime: RenditionRuntime, enabled: bool = False, pcm24_enabled: bool = False, data_saving_enabled: bool = False, studio_data_saving_enabled: bool = False) -> dict:
     payload = _authenticate(raw, signature, timestamp, "RenditionEnqueue", runtime)
     version = payload["identity"]["protocolVersion"]
-    if not enabled or (version == "2" and not pcm24_enabled) or (version == "3" and not data_saving_enabled):
+    if not enabled or (version == "2" and not pcm24_enabled) or (version == "3" and not data_saving_enabled) or (version == "4" and not studio_data_saving_enabled):
         raise RenditionJobError("RENDITION_SERVICE_UNAVAILABLE", 503)
     identity = payload["identity"]
-    if version in ("2", "3"):
+    if version in ("2", "3", "4"):
         try:
             if version == "2":
                 verify_pcm24_release()
             else:
-                verify_opus_release()
+                verify_opus_release(version)
         except RenditionProtocolError:
             raise RenditionJobError("RENDITION_SERVICE_UNAVAILABLE", 503) from None
     _destination(identity, runtime)
@@ -454,6 +454,7 @@ def execute_rendition(job_id: str, *, runtime: RenditionRuntime):
                     source = media / "source.wav"
                     result = runtime.download(grants["source"]["url"], source,
                         context=TransferContext(media, min(deadline, runtime.monotonic() + (timestamp_ms(grants["source"]["expiresAt"]) - _now(runtime)) / 1000), active.canceled,
+                            studio_media_role="source" if identity["protocolVersion"] == "4" else None,
                             max_process_rss_bytes=identity["policy"]["sampledProcessGroupRssStopBytes"] // 2),
                         max_bytes=identity["source"]["sizeBytes"])
                     if result.size_bytes != identity["source"]["sizeBytes"] or result.checksum_sha256 != identity["source"]["checksumSha256"]:
@@ -461,7 +462,7 @@ def execute_rendition(job_id: str, *, runtime: RenditionRuntime):
                     active.check()
                     phase = active.phase = "encoding"
                     active.heartbeat()
-                    compact = identity["protocolVersion"] == "3"
+                    compact = identity["protocolVersion"] in ("3", "4")
                     destination = media / ("output.ogg" if compact else "output.flac")
                     inspection = runtime.encode(identity, source, destination, deadline=min(deadline, runtime.monotonic() + identity["policy"]["encodeBudgetMs"] / 1000), canceled=active.canceled)
                     active.check()
@@ -481,6 +482,7 @@ def execute_rendition(job_id: str, *, runtime: RenditionRuntime):
                     validate_model("RenditionCallback", preview, protocol_version=identity["protocolVersion"])
                     uploaded = runtime.upload(grants["output"]["url"], destination, content_type=output["metadata"]["mimeType"],
                         context=TransferContext(media, min(deadline, runtime.monotonic() + (timestamp_ms(grants["output"]["expiresAt"]) - _now(runtime)) / 1000), active.canceled,
+                            studio_media_role="output" if identity["protocolVersion"] == "4" else None,
                             max_process_rss_bytes=identity["policy"]["sampledProcessGroupRssStopBytes"] // 2),
                         max_bytes=identity["output"]["maxSizeBytes"], expected_checksum_sha256=inspection.checksum_sha256)
                     if uploaded.size_bytes != inspection.size_bytes or uploaded.checksum_sha256 != inspection.checksum_sha256:

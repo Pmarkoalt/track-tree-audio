@@ -22,6 +22,11 @@ import time
 
 
 MAX_GATE_BYTES = 65536
+# Only the private gated descriptor can select one of these RND-4 write roles.
+STUDIO_SOURCE_BYTES = 86_465_536
+STUDIO_DECODED_BYTES = 86_400_000
+STUDIO_OUTPUT_BYTES = 8 * 1024 * 1024
+STUDIO_WRITE_LIMITS = {"source": STUDIO_SOURCE_BYTES, "decoded": STUDIO_DECODED_BYTES}
 
 
 # Private outer-run instrumentation, never a signed audio/job protocol.
@@ -325,7 +330,7 @@ def _exec(gate_fd: int) -> int:
     if not payload:
         return 126  # Owner died before it armed/released the media process.
     instruction = json.loads(payload)
-    if set(instruction) != {"command", "environment", "maxFileBytes"}:
+    if set(instruction) != {"command", "environment", "maxFileBytes", "studioRole"}:
         return 126
     command = instruction["command"]
     environment = instruction["environment"]
@@ -339,8 +344,12 @@ def _exec(gate_fd: int) -> int:
         or any(not isinstance(k, str) or not isinstance(v, str) or "\0" in k + v or "=" in k for k, v in environment.items())
     ):
         return 126
+    role = instruction["studioRole"]
+    if role not in (None, "source", "decoded"):
+        return 126
+    ceiling = STUDIO_WRITE_LIMITS.get(role, 64 * 1024 * 1024)
     if maximum is not None:
-        if type(maximum) is not int or maximum < 1 or maximum > 64 * 1024 * 1024:
+        if type(maximum) is not int or maximum < 1 or maximum > ceiling:
             return 126
         _, current_hard = resource.getrlimit(resource.RLIMIT_FSIZE)
         effective = maximum if current_hard == resource.RLIM_INFINITY else min(maximum, current_hard)

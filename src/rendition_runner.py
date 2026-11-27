@@ -65,12 +65,14 @@ class OpusInspection:
     max_sampled_owned_rss_bytes: int
     elapsed_ms: int
 
+    protocol_version: str = "3"
+
     @property
     def metadata(self) -> dict:
         return validate_model("RenditionMetadata", {
             "mimeType": "audio/ogg", "codec": "opus", "channels": 2, "sampleRateHz": 48000,
             "preSkipFrames": self.pre_skip, "finalGranulePosition": self.final_granule, "sizeBytes": self.size_bytes,
-        }, protocol_version="3")
+        }, protocol_version=self.protocol_version)
 
 
 def _check(canceled: threading.Event, deadline: float) -> None:
@@ -235,6 +237,7 @@ def encode_rendition(
         directory, decoded = _allocations(source, destination)
         owned = [destination, decoded]
         limits = ProcessLimits(
+            studio_workspace=identity["protocolVersion"] == "4",
             max_file_bytes=policy["maxOutputFileBytes"],
             max_scratch_bytes=policy["maxTemporaryBytes"],
             # The job permits one main operation and one heartbeat control
@@ -244,12 +247,14 @@ def encode_rendition(
             max_threads=policy["maxThreads"], poll_interval_seconds=policy["rssSampleIntervalMs"] / 1000,
         )
         expected = identity["source"]
-        compact = identity["protocolVersion"] == "3"
-        pcm24 = identity["protocolVersion"] in ("2", "3")
+        compact = identity["protocolVersion"] in ("3", "4")
+        pcm24 = identity["protocolVersion"] in ("2", "3", "4")
         depth = 24 if pcm24 else 16
         codec = "pcm_s24le" if pcm24 else "pcm_s16le"
         sample_fmt = "s32" if pcm24 else "s16"
-        original_checksum, size = _checksum(source, policy["maxInputFileBytes"], canceled, deadline)
+        source_limit = policy["maxInputFileBytes"]
+        decode_limit = policy["maxDecodedFileBytes"]
+        original_checksum, size = _checksum(source, source_limit, canceled, deadline)
         if original_checksum != expected["checksumSha256"] or size != expected["sizeBytes"]:
             raise RenditionFailure("source_integrity_failed")
         if pcm24:
@@ -257,9 +262,11 @@ def encode_rendition(
         ffmpeg, ffprobe, environment = _runtime()
         peaks = []
 
-        def execute(command: list[str], *, capture=False, encoded_limit=None):
+        def execute(command: list[str], *, capture=False, encoded_limit=None, decoded_output=False):
             _check(canceled, deadline)
             operation_limits = replace(limits, max_child_file_bytes=min(limits.max_file_bytes, encoded_limit)) if encoded_limit is not None else limits
+            if limits.studio_workspace and decoded_output:
+                operation_limits = replace(limits, studio_write_role="decoded")
             result = run_managed(command, directory=directory, environment=environment,
                                  deadline=deadline, canceled=canceled, limits=operation_limits, capture_stdout=capture)
             peaks.append(result.peak_group_rss_bytes)
@@ -291,8 +298,8 @@ def encode_rendition(
                     ffmpeg, "-nostdin", "-v", "error", "-n", "-threads", "2", "-filter_threads", "2",
                     "-protocol_whitelist", "file,pipe", "-f", container, "-i", str(path), "-map", "0:a:0",
                     "-c:a", codec, "-threads", "2", "-f", "s24le" if pcm24 else "s16le", str(decoded),
-                ])
-                checksum, decoded_size = _checksum(decoded, policy["maxDecodedFileBytes"], canceled, deadline)
+                ], decoded_output=True)
+                checksum, decoded_size = _checksum(decoded, decode_limit, canceled, deadline)
                 if decoded_size != expected["sampleCount"] * (6 if pcm24 else 4) or checksum != expected["pcmChecksumSha256"]:
                     raise RenditionFailure(failure)
                 if pcm24:
@@ -350,14 +357,14 @@ def encode_rendition(
             decoded_checksum, _ = decode_pcm(destination, "flac", "output_invalid")
         # The original and encoded object cannot change between validation and
         # handoff. Callback/API independently verifies its immutable object too.
-        if _checksum(source, policy["maxInputFileBytes"], canceled, deadline) != (original_checksum, size):
+        if _checksum(source, source_limit, canceled, deadline) != (original_checksum, size):
             raise RenditionFailure("source_integrity_failed")
         if _checksum(destination, checksum_bound, canceled, deadline) != (encoded_checksum, output_size):
             raise RenditionFailure("output_invalid")
         _check(canceled, deadline)
         if compact:
             inspection = OpusInspection(encoded_checksum, output_size, pre_skip, final_granule,
-                                        max(peaks), int((time.monotonic() - started) * 1000))
+                                        max(peaks), int((time.monotonic() - started) * 1000), identity["protocolVersion"])
         else:
             inspection = RenditionInspection(
                 checksum_sha256=encoded_checksum, pcm_checksum_sha256=decoded_checksum, size_bytes=output_size,

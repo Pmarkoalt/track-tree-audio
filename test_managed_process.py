@@ -158,3 +158,32 @@ def test_child_output_limit_permits_reading_a_larger_bounded_input(tmp_path):
         run("from pathlib import Path; Path('derivative').write_bytes(b'x'*8192)", tmp_path, limits=limits)
     derivative = tmp_path / "derivative"
     assert not derivative.exists() or derivative.stat().st_size <= 1024
+
+
+@pytest.mark.parametrize(("role", "expected"), [(None, 8388608), ("source", 86465536), ("decoded", 86400000)])
+def test_studio_role_sets_native_child_fsize(tmp_path, role, expected):
+    result = run(
+        "import resource; print(resource.getrlimit(resource.RLIMIT_FSIZE)[0])", tmp_path,
+        limits=ProcessLimits(studio_workspace=True, studio_write_role=role, max_file_bytes=8388608),
+        capture_stdout=True,
+    )
+    assert int(result.stdout) == expected
+
+
+def test_studio_cancel_reaps_guardian_and_partial_decoded_file(tmp_path):
+    source = tmp_path / "source.wav"
+    source.touch()
+    event = threading.Event()
+    pids = []
+    timer = threading.Timer(0.25, event.set)
+    timer.start()
+    try:
+        with pytest.raises(ProcessCanceled):
+            run("from pathlib import Path; import time; Path('.rendition-decoded.pcm').touch(); time.sleep(30)",
+                tmp_path, limits=ProcessLimits(studio_workspace=True, studio_write_role="decoded", max_file_bytes=8388608),
+                canceled=event, on_started=pids.append)
+    finally:
+        timer.cancel()
+        timer.join()
+    assert list(tmp_path.iterdir()) == [source]
+    assert_reaped(pids[0])

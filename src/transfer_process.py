@@ -16,6 +16,8 @@ import time
 
 import requests
 
+from .process_guard import STUDIO_SOURCE_BYTES
+
 MAX_RESPONSE_BYTES = 65536
 MAX_MEDIA_BYTES = 64 * 1024 * 1024
 
@@ -93,7 +95,7 @@ def execute_transfer(spec, session):
     options = {"headers": spec["headers"], "allow_redirects": False,
                "stream": True, "timeout": (5, 5)}
     operation = spec["operation"]
-    if operation == "download":
+    if operation in ("download", "studio_download"):
         with session.get(spec["url"], **options) as response:
             _response_status(response)
             if response.status_code != 200:
@@ -141,7 +143,7 @@ def execute_transfer(spec, session):
 
 
 def _validate_spec(spec):
-    if not isinstance(spec, dict) or spec.get("operation") not in ("download", "upload", "control"):
+    if not isinstance(spec, dict) or spec.get("operation") not in ("download", "studio_download", "upload", "control"):
         raise TransferFault("invalid_allocation")
     control = spec["operation"] == "control"
     required = {"operation", "url", "headers", "maxBytes", "deadline"}
@@ -154,6 +156,10 @@ def _validate_spec(spec):
     if set(spec) != required:
         raise TransferFault("invalid_allocation")
     ceiling = MAX_RESPONSE_BYTES if control else MAX_MEDIA_BYTES
+    if spec["operation"] == "studio_download":
+        if not isinstance(spec["path"], str) or Path(spec["path"]).name != "source.wav":
+            raise TransferFault("invalid_allocation")
+        ceiling = STUDIO_SOURCE_BYTES
     if type(spec["maxBytes"]) is not int or not 0 < spec["maxBytes"] <= ceiling:
         raise TransferFault("invalid_limit")
     if type(spec["deadline"]) not in (float, int) or not math.isfinite(spec["deadline"]):
