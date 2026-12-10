@@ -26,7 +26,7 @@ from .audio_transfer import (
 from .managed_process import ProcessCanceled, ProcessDeadline, ProcessLimit
 from .rendition_models import (
     MAX_SIGNED_BYTES, RenditionProtocolError, RenditionReleaseUnavailable, identity_hash, parse_model,
-    timestamp_ms, validate_identity, validate_model, verify_pcm24_release, verify_opus_release, wire_bytes,
+    timestamp_ms, validate_identity, validate_model, verify_pcm24_release, verify_opus_release, verify_aiff_release, wire_bytes,
 )
 from .security import (
     verify_hmac_signature, is_media_url_allowed,
@@ -102,16 +102,18 @@ def _destination(identity, runtime):
         raise RenditionJobError("RENDITION_PAYLOAD_INVALID", 400)
 
 
-def accept_rendition(raw: bytes, signature: str, timestamp: str, *, runtime: RenditionRuntime, enabled: bool = False, pcm24_enabled: bool = False, data_saving_enabled: bool = False, studio_data_saving_enabled: bool = False) -> dict:
+def accept_rendition(raw: bytes, signature: str, timestamp: str, *, runtime: RenditionRuntime, enabled: bool = False, pcm24_enabled: bool = False, data_saving_enabled: bool = False, studio_data_saving_enabled: bool = False, aiff_enabled: bool = False) -> dict:
     payload = _authenticate(raw, signature, timestamp, "RenditionEnqueue", runtime)
     version = payload["identity"]["protocolVersion"]
-    if not enabled or (version == "2" and not pcm24_enabled) or (version == "3" and not data_saving_enabled) or (version == "4" and not studio_data_saving_enabled):
+    if not enabled or (version == "2" and not pcm24_enabled) or (version == "3" and not data_saving_enabled) or (version == "4" and not studio_data_saving_enabled) or (version == "5" and not aiff_enabled):
         raise RenditionJobError("RENDITION_SERVICE_UNAVAILABLE", 503)
     identity = payload["identity"]
-    if version in ("2", "3", "4"):
+    if version in ("2", "3", "4", "5"):
         try:
             if version == "2":
                 verify_pcm24_release()
+            elif version == "5":
+                verify_aiff_release()
             else:
                 verify_opus_release(version)
         except RenditionProtocolError:
@@ -451,7 +453,7 @@ def execute_rendition(job_id: str, *, runtime: RenditionRuntime):
                     if already_attempted:
                         raise RuntimeError("Rendition execution was interrupted")
                     grants = active.refresh()
-                    source = media / "source.wav"
+                    source = media / ("source.aiff" if identity["protocolVersion"] == "5" else "source.wav")
                     result = runtime.download(grants["source"]["url"], source,
                         context=TransferContext(media, min(deadline, runtime.monotonic() + (timestamp_ms(grants["source"]["expiresAt"]) - _now(runtime)) / 1000), active.canceled,
                             studio_media_role="source" if identity["protocolVersion"] == "4" else None,

@@ -27,6 +27,10 @@ V3_SCHEMA_PATH = SCHEMA_PATH.with_name("rendition-protocol-v3.schema.json")
 V3_SCHEMA_SHA256 = "dae87c91a7dd725447a1a0e67ae42abbe144d4316fed17dbcd5f89df3bcf3fc6"
 V4_SCHEMA_PATH = SCHEMA_PATH.with_name("rendition-protocol-v4.schema.json")
 V4_SCHEMA_SHA256 = "8d3f656014be930f637a922d5b60a27f81717f638b3ede6469c078d62caed317"
+V5_SCHEMA_PATH = SCHEMA_PATH.with_name("rendition-protocol-v5.schema.json")
+V5_SCHEMA_SHA256 = "e74a65c83a01c869c57935c265b71d3e6ffba48e22026461f9c528135d8c89b5"
+V5_MANIFEST_PATH = SCHEMA_PATH.with_name("RND-5-v1.manifest.json")
+V5_MANIFEST_SHA256 = "db0c33c1952e351e0ff7357cfe691e587b05d3ebdcd3e719fef2c2d74c61544d"
 MAX_SIGNED_BYTES = 65536
 _UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _DATE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?Z$", re.ASCII)
@@ -64,7 +68,8 @@ def timestamp_ms(value: str) -> int:
 
 def _artifact(version):
     releases = {"1": (SCHEMA_PATH, SCHEMA_SHA256), "2": (V2_SCHEMA_PATH, V2_SCHEMA_SHA256),
-                "3": (V3_SCHEMA_PATH, V3_SCHEMA_SHA256), "4": (V4_SCHEMA_PATH, V4_SCHEMA_SHA256)}
+                "3": (V3_SCHEMA_PATH, V3_SCHEMA_SHA256), "4": (V4_SCHEMA_PATH, V4_SCHEMA_SHA256),
+                "5": (V5_SCHEMA_PATH, V5_SCHEMA_SHA256)}
     _require(version in releases)
     path, pin = releases[version]
     try:
@@ -75,7 +80,7 @@ def _artifact(version):
             _require(hashlib.sha256(raw).hexdigest() == pin)
             return raw
     except Exception:
-        if version in ("2", "3", "4"):
+        if version in ("2", "3", "4", "5"):
             raise RenditionReleaseUnavailable() from None
         raise RenditionProtocolError() from None
 
@@ -88,7 +93,40 @@ def verify_opus_release(version="3"):
     _artifact(version)
 
 
-@lru_cache(maxsize=4)
+def aiff_release_limits():
+    """The pinned canonical manifest owns the RND-5 format/resource envelope."""
+    try:
+        with os.fdopen(os.open(V5_MANIFEST_PATH, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
+            info = os.fstat(source.fileno())
+            _require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= 1024 * 1024)
+            raw = source.read(1024 * 1024 + 1)
+        _require(hashlib.sha256(raw).hexdigest() == V5_MANIFEST_SHA256)
+        manifest = json.loads(raw)
+        _require(manifest["protocolVersion"] == "5")
+        _require(manifest["artifacts"]["openapi/rendition-protocol-v5.schema.json"] == V5_SCHEMA_SHA256)
+        return manifest["limits"]
+    except Exception:
+        raise RenditionReleaseUnavailable() from None
+
+
+def verify_aiff_release():
+    # This is intentionally uncached at admission, including after a schema was
+    # already parsed: replacing either installed file cannot create new work.
+    _artifact("5")
+    aiff_release_limits()
+
+
+def aiff_source_geometry(rate, frames, size):
+    limits = aiff_release_limits()
+    packed = frames * limits["bytesPerFrame"]
+    return (rate in limits["sampleRatesHz"]
+            and limits["minDurationSeconds"] * rate <= frames <= limits["maxDurationSeconds"] * rate
+            and packed <= limits["maxPackedDecodeBytes"]
+            and size <= limits["maxInputBytes"] and size % 2 == 0
+            and limits["minAiffOverheadBytes"] <= size - packed <= limits["maxAiffOverheadBytes"])
+
+
+@lru_cache(maxsize=5)
 def _definitions(version="1"):
     return json.loads(_artifact(version))["$defs"]
 
@@ -214,6 +252,8 @@ def _invariants(value, version="1"):
                 _require(44 <= value["sizeBytes"] - frames * 6 <= 65536)
         else:
             _timeline(value)
+        if version == "5" and value.get("codec") == "pcm_s16be":
+            _require(aiff_source_geometry(value["sampleRateHz"], value["sampleCount"], value["sizeBytes"]))
         if value.get("codec") == "pcm_s16le":
             _require(value["sizeBytes"] >= value["sampleCount"] * 4 + 44)
     if value.get("mode") == "identity" and "sourceSampleCount" in value:
@@ -236,7 +276,7 @@ def _invariants(value, version="1"):
     if value.get("action") == "callback":
         identity = value["identity"]
         _require(timestamp_ms(value["finishedAt"]) >= timestamp_ms(identity["createdAt"]))
-        if version in ("2", "3", "4"):
+        if version in ("2", "3", "4", "5"):
             elapsed = timestamp_ms(value["finishedAt"]) - timestamp_ms(identity["createdAt"])
             _require(value["processingTimeMs"] <= elapsed + 1)
         if value["status"] == "completed":
@@ -281,7 +321,7 @@ def validate_model(name: str, value: Any, *, protocol_version=None) -> Any:
             identity = value if name == "RenditionIdentity" else value.get("identity", {}) if isinstance(value, dict) else {}
             protocol_version = identity.get("protocolVersion", "1") if isinstance(identity, dict) else "1"
         definitions = _definitions(protocol_version)
-        selected = f"RenditionV{protocol_version}" + name[len("Rendition"):] if protocol_version in ("2", "3", "4") else name
+        selected = f"RenditionV{protocol_version}" + name[len("Rendition"):] if protocol_version in ("2", "3", "4", "5") else name
         if protocol_version == "3" and name == "RenditionSource":
             selected = "RenditionV2Source"  # The compact profile reuses the PCM24 source binding.
         if selected not in definitions:

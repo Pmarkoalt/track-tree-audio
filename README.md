@@ -62,6 +62,16 @@ Cancellation and delivery cleanup remain available while admissions are disabled
 `RENDITION_WORK_ROOT`, when supplied, must be an absolute private scratch path.
 The default scratch root is isolated by the configured Redis namespace.
 
+RND-5 adds the separate, default-off `RENDITIONS_AIFF_ENABLED` worker gate.
+Together with the overall gate, it permits only signed PCM16 stereo FORM/AIFF
+at 44.1/48 kHz within the canonical 6–380 second and 64 MiB intersections.
+The exact installed protocol-5 schema and release manifest are checked before
+admission, including after cached validation. Header-derived endian-normalized
+PCM, independent native decoding, FLAC samples, frame coverage and source bytes
+must agree; no inference, resampling, gain or new Version is involved.
+Public API/client/player integration and joined release qualification are
+separate from this worker implementation. Protocols 1–4 retain their artifacts.
+
 For a separately qualified pilot, run execution and delivery as separate core
 workers so codec work cannot block callback retry. Change the prefixes below to
 match `AUDIO_REDIS_PREFIX`; keep the existing inference worker/environment separate.

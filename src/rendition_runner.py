@@ -12,6 +12,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import stat
 import struct
 import threading
@@ -19,6 +20,7 @@ import time
 
 from .env import settings
 from .rendition_opus import read_opus_timing, render_opus
+from .rendition_aiff import InvalidAiffLayout, read_aiff_layout
 from .managed_process import ProcessCanceled, ProcessDeadline, ProcessFailed, ProcessLimit, ProcessLimits, run_managed
 from .rendition_models import validate_identity, validate_model
 
@@ -193,11 +195,40 @@ def _packed_wave(source: Path, expected: dict, canceled, deadline):
             raise RenditionFailure("source_integrity_failed")
 
 
-def _streaminfo(header, frames):
+def _packed_aiff(source: Path, expected: dict, canceled, deadline):
+    with _readonly(source) as (aiff, info):
+        def read_at(offset, length):
+            _check(canceled, deadline)
+            aiff.seek(offset)
+            return aiff.read(length)
+        try:
+            layout = read_aiff_layout(info.st_size, read_at)
+        except InvalidAiffLayout:
+            raise RenditionFailure("source_integrity_failed") from None
+        if any(layout[key] != expected[key] for key in ("sampleRateHz", "sampleCount", "channels", "bitDepth")):
+            raise RenditionFailure("source_integrity_failed")
+        aiff.seek(layout["pcmOffset"])
+        remaining, digest = layout["pcmBytes"], hashlib.sha256()
+        while remaining:
+            _check(canceled, deadline)
+            block = aiff.read(min(65536, remaining))
+            if not block or len(block) % 4:
+                raise RenditionFailure("source_integrity_failed")
+            # Swap representation only, independently of native decode. Signed
+            # extremes and every low bit remain unchanged on either host endian.
+            normalized = bytearray(len(block))
+            normalized[::2], normalized[1::2] = block[1::2], block[::2]
+            digest.update(normalized)
+            remaining -= len(block)
+        if digest.hexdigest() != expected["pcmChecksumSha256"]:
+            raise RenditionFailure("source_integrity_failed")
+
+
+def _streaminfo(header, frames, *, rate=48000, depth=24):
     if len(header) != 42 or header[:4] != b"fLaC" or header[4] & 127 or int.from_bytes(header[5:8],"big") != 34:
         raise RenditionFailure("output_invalid")
     fields = int.from_bytes(header[18:26],"big")
-    if fields >> 44 != 48000 or (fields >> 41) & 7 != 1 or (fields >> 36) & 31 != 23 or fields & ((1<<36)-1) != frames:
+    if fields >> 44 != rate or (fields >> 41) & 7 != 1 or (fields >> 36) & 31 != depth - 1 or fields & ((1<<36)-1) != frames:
         raise RenditionFailure("output_invalid")
 
 
@@ -249,8 +280,12 @@ def encode_rendition(
         expected = identity["source"]
         compact = identity["protocolVersion"] in ("3", "4")
         pcm24 = identity["protocolVersion"] in ("2", "3", "4")
+        aiff = identity["protocolVersion"] == "5"
+        strict_geometry = pcm24 or aiff
+        source_format = "aiff" if aiff else "wav"
         depth = 24 if pcm24 else 16
         codec = "pcm_s24le" if pcm24 else "pcm_s16le"
+        source_codec = "pcm_s16be" if aiff else codec
         sample_fmt = "s32" if pcm24 else "s16"
         source_limit = policy["maxInputFileBytes"]
         decode_limit = policy["maxDecodedFileBytes"]
@@ -259,6 +294,8 @@ def encode_rendition(
             raise RenditionFailure("source_integrity_failed")
         if pcm24:
             _packed_wave(source,expected,canceled,deadline)
+        elif aiff:
+            _packed_aiff(source,expected,canceled,deadline)
         ffmpeg, ffprobe, environment = _runtime()
         peaks = []
 
@@ -276,14 +313,14 @@ def encode_rendition(
             try:
                 probe = json.loads(execute([
                     ffprobe, "-v", "error", "-threads", "2", "-protocol_whitelist", "file,pipe", "-f", container,
-                    *([] if pcm24 else ["-select_streams","a:0"]), "-show_entries",
+                    *([] if strict_geometry else ["-select_streams","a:0"]), "-show_entries",
                     "stream=codec_type,codec_name,sample_fmt,sample_rate,channels,bits_per_sample,bits_per_raw_sample,time_base,start_pts,duration_ts",
                     "-of", "json", str(path),
                 ], capture=True))
                 streams = probe["streams"]
                 stream = streams[0]
                 measured_depth = stream["bits_per_sample"] if codec.startswith("pcm_") else stream["bits_per_raw_sample"]
-                if pcm24 and (stream["codec_type"] != "audio" or stream["time_base"] != "1/48000" or int(stream.get("start_pts",0)) != 0 or int(stream["duration_ts"]) != expected["sampleCount"]):
+                if strict_geometry and (stream["codec_type"] != "audio" or stream["time_base"] != f"1/{expected['sampleRateHz']}" or int(stream.get("start_pts",0)) != 0 or int(stream["duration_ts"]) != expected["sampleCount"]):
                     raise RenditionFailure(failure)
                 if (len(streams) != 1 or stream["codec_name"] != codec or stream["sample_fmt"] != sample_fmt
                         or int(stream["sample_rate"]) != expected["sampleRateHz"]
@@ -302,7 +339,7 @@ def encode_rendition(
                 checksum, decoded_size = _checksum(decoded, decode_limit, canceled, deadline)
                 if decoded_size != expected["sampleCount"] * (6 if pcm24 else 4) or checksum != expected["pcmChecksumSha256"]:
                     raise RenditionFailure(failure)
-                if pcm24:
+                if strict_geometry:
                     frames = expected["sampleCount"]
                     window = (frames + 511) // 512
                     coverage = execute([
@@ -311,12 +348,14 @@ def encode_rendition(
                         "-af",f"asetnsamples=n={window}:p=0","-threads","2","-c:a",codec,"-f","framehash","-hash","sha256","-"
                     ],capture=True).decode("ascii").splitlines()
                     rows = [line.split(",") for line in coverage if not line.startswith("#")]
-                    if "#tb 0: 1/48000" not in coverage or len(rows) != (frames+window-1)//window:
+                    if f"#tb 0: 1/{expected['sampleRateHz']}" not in coverage or len(rows) != (frames+window-1)//window:
                         raise RenditionFailure(failure)
                     for index, row in enumerate(rows):
                         position = index * window
                         length = min(window,frames-position)
-                        if len(row) != 6 or [part.strip() for part in row[:5]] != [str(v) for v in (0,position,position,length,length*6)]:
+                        if len(row) != 6 or [part.strip() for part in row[:5]] != [str(v) for v in (0,position,position,length,length*(6 if pcm24 else 4))]:
+                            raise RenditionFailure(failure)
+                        if aiff and re.fullmatch(r"[0-9a-f]{64}", row[5].strip()) is None:
                             raise RenditionFailure(failure)
                 return checksum, decoded_size
             except ProcessFailed:
@@ -324,8 +363,8 @@ def encode_rendition(
 
         # The same bounded decoder verifies canonical WAV including PCM16
         # WAVE_FORMAT_EXTENSIBLE; Python3.11 wave is not a competing parser.
-        probe_audio(source, container="wav", codec=codec, failure="source_integrity_failed")
-        pcm_checksum, _ = decode_pcm(source, "wav", "source_integrity_failed")
+        probe_audio(source, container=source_format, codec=source_codec, failure="source_integrity_failed")
+        pcm_checksum, _ = decode_pcm(source, source_format, "source_integrity_failed")
         decoded.unlink()
 
         if compact:
@@ -339,7 +378,7 @@ def encode_rendition(
         else:
             execute([
                 ffmpeg, "-nostdin", "-v", "error", "-n", "-threads", "2", "-filter_threads", "2",
-                "-protocol_whitelist", "file,pipe", "-f", "wav", "-i", str(source), "-map", "0:a:0",
+                "-protocol_whitelist", "file,pipe", "-f", source_format, "-i", str(source), "-map", "0:a:0",
                 "-map_metadata", "-1", "-vn", "-c:a", "flac", "-sample_fmt", sample_fmt, *(["-bits_per_raw_sample","24"] if pcm24 else []), "-compression_level", "5",
                 "-threads", "2", "-fs", str(identity["output"]["maxSizeBytes"]), "-f", "flac", str(destination),
             ])
@@ -349,8 +388,8 @@ def encode_rendition(
             raise RenditionFailure("processing_limit")
         if not compact:
             with _readonly(destination) as (result, _):
-                if pcm24:
-                    _streaminfo(result.read(42),expected["sampleCount"])
+                if strict_geometry:
+                    _streaminfo(result.read(42),expected["sampleCount"],rate=expected["sampleRateHz"],depth=depth)
                 elif result.read(4) != b"fLaC":
                     raise RenditionFailure("output_invalid")
             probe_audio(destination, container="flac", codec="flac", failure="output_invalid")

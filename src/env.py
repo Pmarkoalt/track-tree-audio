@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     renditions_pcm24_enabled: bool = False
     renditions_studio_data_saving_enabled: bool = False
     renditions_data_saving_enabled: bool = False
+    renditions_aiff_enabled: bool = False
     rendition_api_base_url: str = ""
     rendition_work_root: str = ""
 
