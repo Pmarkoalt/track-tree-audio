@@ -57,6 +57,12 @@ def test_aiff_actual_signing_matches_independent_exact_utf8(item):
     assert verify_hmac_signature(body, signature, RELEASE["timestamp"], secret=RELEASE["secret"], now=int(RELEASE["timestamp"]))
 
 
+@pytest.mark.parametrize("item", RELEASE["authenticationCases"], ids=lambda item: item["name"])
+def test_aiff_all_canonical_authentication_vectors_include_byte_changes_and_expiry(item):
+    assert verify_hmac_signature(item["rawBody"].encode(), item["signature"], item["timestamp"],
+                                 secret=RELEASE["secret"], now=int(RELEASE["timestamp"])) is (item["expected"] == "valid")
+
+
 def test_aiff_installed_artifacts_are_exact_canonical_bytes():
     folder = Path(models.__file__).with_name("contracts")
     assert (folder / "rendition-protocol-v5.schema.json").read_bytes() == (CONTRACTS / "openapi/rendition-protocol-v5.schema.json").read_bytes()
