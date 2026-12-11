@@ -406,6 +406,14 @@ def _persist_terminal(identity, payload, runtime, lease):
     runtime.schedule_callback(identity["jobId"], 0)
 
 
+def _local_aiff_work_allowed(identity):
+    # Protocols 1–4 retain their existing execution/delivery behavior. RND-5
+    # consumes the worker's current configuration, not its old HTTP admission.
+    return identity["protocolVersion"] != "5" or (
+        settings.renditions_enabled and settings.renditions_aiff_enabled
+    )
+
+
 def execute_rendition(job_id: str, *, runtime: RenditionRuntime):
     current = runtime.store.load(job_id)
     if not current:
@@ -421,6 +429,10 @@ def execute_rendition(job_id: str, *, runtime: RenditionRuntime):
     immutable_monotonic_deadline = runtime.monotonic() + max(0, remaining)
     if remaining <= 0:
         runtime.store.transition(job_id, expected_statuses={"queued", "processing"}, changes={"status": "canceled", "stopCode": "RENDITION_EXPIRED"}, retention_seconds=_retention(identity, runtime))
+        return
+    if not _local_aiff_work_allowed(identity):
+        # Keep immutable admission/deadlines. Existing bounded recovery can
+        # resume an enabled worker or expire this row without native work.
         return
     global_lease = _lease(runtime, "global", "execution", remaining + 10)
     if not global_lease.acquire(blocking=False):
@@ -551,6 +563,11 @@ def deliver_rendition(job_id: str, *, runtime: RenditionRuntime):
         payload = parse_model("RenditionCallback", raw, protocol_version=identity["protocolVersion"])
         if payload["identity"] != identity:
             raise RenditionProtocolError()
+        if payload["status"] == "completed" and not _local_aiff_work_allowed(identity):
+            # Never rewrite signed terminal bytes or spend a POST attempt while
+            # disabled. Failure/cancel handling and the original delivery
+            # horizon remain authoritative; recovery exhausts it on time.
+            return
         attempts += 1
         # A crash after consuming an attempt still leaves a conservative bounded
         # next-delivery time; it cannot bypass the frozen backoff policy.

@@ -1,6 +1,9 @@
 """RND-5 admission/control through real handlers, with controlled state only."""
 
 import copy
+import base64
+import hashlib
+from dataclasses import replace
 
 import pytest
 
@@ -114,7 +117,80 @@ def test_aiff_actual_http_flag_and_cancel_survive_profile_disablement(harness, m
     monkeypatch.setattr(settings, "renditions_aiff_enabled", True)
     assert post("/renditions", request).status_code == 202
     monkeypatch.setattr(settings, "renditions_aiff_enabled", False)
+    monkeypatch.setattr(settings, "renditions_enabled", False)
     canceled = post(f"/renditions/{harness.identity['jobId']}/cancel", {"action": "cancel", "identity": copy.deepcopy(harness.identity)})
     assert canceled.status_code == 200
     assert canceled.json()["status"] == "canceled"
     assert not list(harness.runtime.work_root.iterdir())
+
+
+@pytest.mark.parametrize("disabled", ["renditions_enabled", "renditions_aiff_enabled"])
+def test_aiff_recreated_celery_worker_refuses_accepted_work_before_io(harness, monkeypatch, disabled):
+    from src import rendition_service
+    request = select_aiff(harness)
+    monkeypatch.setattr(settings, "renditions_enabled", True)
+    monkeypatch.setattr(settings, "renditions_aiff_enabled", True)
+    job_id = jobs.accept_rendition(*signed(harness, request), runtime=harness.runtime,
+                                  enabled=True, aiff_enabled=True)["jobId"]
+    # A newly constructed execution runtime reads the same durable namespace.
+    fresh = replace(harness.runtime)
+    monkeypatch.setattr(rendition_service, "rendition_runtime", lambda: fresh)
+    monkeypatch.setattr(settings, disabled, False)
+    rendition_service.execute_task.run(job_id)
+    assert harness.counts == {"encode": 0, "upload": 0, "download": 0}
+    assert not harness.posts and not harness.callbacks and not harness.db.leases
+    row = fresh.store.load(job_id)
+    assert row["status"] == "queued" and row["executionAttempts"] == 0
+    assert row["identity"] == harness.identity
+    assert not list(fresh.work_root.iterdir())
+    # Disablement never creates a new execution window or prevents expiry.
+    harness.clock[0] = models.timestamp_ms(harness.identity["deadlineAt"]) / 1000 + .001
+    jobs.recover_renditions(runtime=fresh)
+    row = fresh.store.load(job_id)
+    assert row["status"] == "canceled" and row["stopCode"] == "RENDITION_EXPIRED"
+    assert row["identity"] == harness.identity and row["executionAttempts"] == 0
+    assert not harness.posts and not harness.db.leases
+
+
+@pytest.mark.parametrize("disabled", ["renditions_enabled", "renditions_aiff_enabled"])
+@pytest.mark.parametrize("outcome", ["completed", "failed"])
+def test_aiff_disabled_callback_worker_preserves_success_bytes_and_allows_failure_cleanup(harness, monkeypatch, disabled, outcome):
+    from src import rendition_service
+    from test_rendition_jobs import iso
+    request = select_aiff(harness)
+    monkeypatch.setattr(settings, "renditions_enabled", True)
+    monkeypatch.setattr(settings, "renditions_aiff_enabled", True)
+    job_id = jobs.accept_rendition(*signed(harness, request), runtime=harness.runtime,
+                                  enabled=True, aiff_enabled=True)["jobId"]
+    payload = vector(outcome)["payload"]
+    payload["identity"] = copy.deepcopy(harness.identity)
+    payload["finishedAt"] = iso(int(harness.clock[0] * 1000))
+    payload["processingTimeMs"] = 0
+    if outcome == "completed":
+        payload["output"]["allocationId"] = harness.identity["output"]["id"]
+        payload["output"]["fileKey"] = harness.identity["output"]["fileKey"]
+    models.validate_model("RenditionCallback", payload, protocol_version="5")
+    raw = models.wire_bytes(payload)
+    deadline = min(models.timestamp_ms(harness.identity["deliveryDeadlineAt"]),
+                   int(harness.clock[0] * 1000) + harness.identity["policy"]["callbackPostFinishHorizonMs"])
+    harness.db.store.rows[job_id].update(status="callback_pending", terminalBodyBase64=base64.b64encode(raw).decode(),
+        terminalSha256=hashlib.sha256(raw).hexdigest(), deliveryDeadlineMs=deadline, nextCallbackAtMs=int(harness.clock[0] * 1000))
+    fresh = replace(harness.runtime)
+    monkeypatch.setattr(rendition_service, "rendition_runtime", lambda: fresh)
+    monkeypatch.setattr(settings, disabled, False)
+    rendition_service.callback_task.run(job_id)
+    row = fresh.store.load(job_id)
+    assert base64.b64decode(row["terminalBodyBase64"]) == raw and row["terminalSha256"] == hashlib.sha256(raw).hexdigest()
+    assert row["deliveryDeadlineMs"] == deadline and not harness.db.leases
+    if outcome == "failed":
+        assert row["status"] == "failed" and row["delivered"] is True and row["callbackAttempts"] == 1
+        assert [body for _, body in harness.posts] == [raw]
+    else:
+        assert not harness.posts and row["callbackAttempts"] == 0 and row.get("delivered") is not True
+        assert row["status"] == "callback_pending"
+        harness.clock[0] = deadline / 1000 + .001
+        jobs.recover_renditions(runtime=fresh)
+        row = fresh.store.load(job_id)
+        assert row["status"] == "delivery_exhausted" and row["deliveryDeadlineMs"] == deadline
+        assert base64.b64decode(row["terminalBodyBase64"]) == raw and not harness.posts
+    assert harness.counts == {"encode": 0, "upload": 0, "download": 0} and not list(fresh.work_root.iterdir())
