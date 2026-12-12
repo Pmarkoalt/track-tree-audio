@@ -1,0 +1,132 @@
+{
+  "releaseId": "RND-6-v1",
+  "protocolVersion": "6",
+  "profile": {
+    "catalogRevision": "rnd-6-flac-aiff-pcm24-v1",
+    "id": "flac-aiff-stereo-pcm24",
+    "revision": 1
+  },
+  "encoding": {
+    "container": "flac",
+    "codec": "flac",
+    "channels": 2,
+    "bitDepth": 24,
+    "sampleRatePolicy": "preserve",
+    "gainPolicy": "preserve",
+    "timelinePolicy": "identity",
+    "compressionLevel": 5
+  },
+  "limits": {
+    "minDurationSeconds": 6,
+    "maxDurationSeconds": 180,
+    "sampleRatesHz": [
+      44100,
+      48000
+    ],
+    "bytesPerFrame": 6,
+    "minAiffOverheadBytes": 54,
+    "maxAiffOverheadBytes": 65536,
+    "maxAiffChunks": 64,
+    "maxInputBytes": 67108864,
+    "maxEncodedBytes": 67108864,
+    "maxPackedDecodeBytes": 67108864
+  },
+  "executionPolicy": {
+    "revision": 1,
+    "executionBudgetMs": 180000,
+    "downloadBudgetMs": 30000,
+    "uploadBudgetMs": 30000,
+    "encodeBudgetMs": 60000,
+    "heartbeatIntervalMs": 20000,
+    "leaseMs": 60000,
+    "maxConsecutiveControlFailures": 3,
+    "maxExecutionAttempts": 1,
+    "maxCallbackAttempts": 6,
+    "callbackBackoffMs": [
+      1000,
+      2000,
+      4000,
+      8000,
+      16000
+    ],
+    "callbackPostFinishHorizonMs": 120000,
+    "callbackCreationHorizonMs": 600000,
+    "controlBudgetMs": 10000,
+    "maxGrantLifetimeMs": 120000,
+    "maxTemporaryBytes": 268435456,
+    "maxThreads": 2,
+    "maxInputFileBytes": 67108864,
+    "maxOutputFileBytes": 67108864,
+    "maxDecodedFileBytes": 67108864,
+    "maxSignedRequestBytes": 65536,
+    "maxSignedResponseBytes": 65536,
+    "sampledProcessGroupRssStopBytes": 536870912,
+    "rssSampleIntervalMs": 100,
+    "sampledRssScope": "executor_guardian_sampler"
+  },
+  "rolloutPolicy": {
+    "enabledByDefault": false,
+    "ownerActiveJobs": 1,
+    "globalActiveJobs": 2,
+    "workerConcurrency": 1,
+    "ownerRollingWindowMs": 86400000,
+    "ownerWindowAdmissions": 4,
+    "maxDeliberateRetries": 1,
+    "activeReservationBytes": 134217728,
+    "retainedPutGraceMs": 60000,
+    "executionBudgetMs": 180000,
+    "downloadBudgetMs": 30000,
+    "uploadBudgetMs": 30000,
+    "encodeBudgetMs": 60000,
+    "heartbeatIntervalMs": 20000,
+    "leaseMs": 60000,
+    "maxConsecutiveControlFailures": 3,
+    "maxExecutionAttempts": 1,
+    "enqueueAttempts": 3,
+    "enqueueBackoffMs": [
+      1000,
+      5000
+    ],
+    "enqueueHorizonMs": 60000,
+    "maxCallbackAttempts": 6,
+    "callbackBackoffMs": [
+      1000,
+      2000,
+      4000,
+      8000,
+      16000
+    ],
+    "callbackPostFinishHorizonMs": 120000,
+    "callbackCreationHorizonMs": 600000,
+    "controlBudgetMs": 10000,
+    "maxGrantLifetimeMs": 120000,
+    "cancelTombstoneAfterDeadlineMs": 86400000,
+    "sweepIntervalMs": 10000,
+    "sweepMaxJobs": 25,
+    "maxThreads": 2,
+    "maxTemporaryBytes": 268435456,
+    "maxInputFileBytes": 67108864,
+    "maxOutputFileBytes": 67108864,
+    "maxDecodedFileBytes": 67108864,
+    "maxSignedRequestBytes": 65536,
+    "maxSignedResponseBytes": 65536,
+    "sampledProcessGroupRssStopBytes": 536870912,
+    "rssSampleIntervalMs": 100,
+    "sampledRssScope": "executor_guardian_sampler"
+  },
+  "readerCompatibility": {
+    "omission": "RND-1-v1",
+    "supportedCatalog": "rnd-6-flac-aiff-pcm24-v1",
+    "discovery": [
+      "RND-1-v1",
+      "RND-6-v1"
+    ],
+    "selectedCommand": "RND-6-v1",
+    "guest": "issued-session-RND-6-v1"
+  },
+  "artifacts": {
+    "openapi/rendition-protocol-v6.schema.json": "01297bbaeda92250255ad602f1374516d4c60ee6a908b047fb5a15233f4f3d2b",
+    "fixtures/rendition-protocol-v6.json": "095947bb0cafce201b833fad066850c197a99f0cc8720601391b80e6a87acb2c",
+    "fixtures/rendition-aiff-layout-v6.json": "198c81b51aea78f8979ca1e9b6360eb4354ecb02bd5d5de3c732cdd8f9642869"
+  }
+}

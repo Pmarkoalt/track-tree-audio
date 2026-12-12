@@ -19,8 +19,9 @@ def _require(condition):
         raise InvalidAiffLayout()
 
 
-def read_aiff_layout(size_bytes, read_at):
-    limits = aiff_release_limits()
+def read_aiff_layout(size_bytes, read_at, *, protocol_version="5"):
+    limits = aiff_release_limits(protocol_version)
+    bit_depth = 24 if protocol_version == "6" else 16
     _require(type(size_bytes) is int and limits["minAiffOverheadBytes"] <= size_bytes <= limits["maxInputBytes"])
 
     def read(offset, length):
@@ -45,7 +46,7 @@ def read_aiff_layout(size_bytes, read_at):
             _require(rate is None and length == 18)
             comm = read(start, 18)
             channels, frames, depth = struct.unpack(">HIH", comm[:8])
-            _require(channels == 2 and depth == 16)
+            _require(channels == 2 and depth == bit_depth)
             rate = {bytes.fromhex("400eac44000000000000"): 44100,
                     bytes.fromhex("400ebb80000000000000"): 48000}.get(bytes(comm[8:]))
             _require(rate is not None)
@@ -58,7 +59,7 @@ def read_aiff_layout(size_bytes, read_at):
             read(end, 1)
         cursor = following
     _require(cursor == size_bytes and None not in (rate, frames, pcm_offset, pcm_bytes))
-    _require(pcm_bytes == frames * limits["bytesPerFrame"] and aiff_source_geometry(rate, frames, size_bytes))
-    return {"sampleRateHz": rate, "sampleCount": frames, "channels": 2, "bitDepth": 16,
+    _require(pcm_bytes == frames * limits["bytesPerFrame"] and aiff_source_geometry(rate, frames, size_bytes, protocol_version))
+    return {"sampleRateHz": rate, "sampleCount": frames, "channels": 2, "bitDepth": bit_depth,
             "pcmOffset": pcm_offset, "pcmBytes": pcm_bytes, "chunkCount": chunks,
             "overheadBytes": size_bytes - pcm_bytes}

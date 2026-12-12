@@ -22,7 +22,7 @@ from .env import settings
 from .rendition_opus import read_opus_timing, render_opus
 from .rendition_aiff import InvalidAiffLayout, read_aiff_layout
 from .managed_process import ProcessCanceled, ProcessDeadline, ProcessFailed, ProcessLimit, ProcessLimits, run_managed
-from .rendition_models import validate_identity, validate_model
+from .rendition_models import AIFF_PROTOCOL_VERSIONS, validate_identity, validate_model
 
 
 class RenditionFailure(RuntimeError):
@@ -195,19 +195,47 @@ def _packed_wave(source: Path, expected: dict, canceled, deadline):
             raise RenditionFailure("source_integrity_failed")
 
 
-def _packed_aiff(source: Path, expected: dict, canceled, deadline):
+def _pcm24be_sha256(read, remaining: int, *, checkpoint):
+    """Hash only the signed PCM words, in packed little-endian order."""
+    digest = hashlib.sha256()
+    tail = b""
+    while remaining:
+        checkpoint()
+        block = read(min(65536, remaining))
+        if not block:
+            raise RenditionFailure("source_integrity_failed")
+        remaining -= len(block)
+        block = tail + block
+        aligned = len(block) - len(block) % 3
+        tail = block[aligned:]
+        normalized = bytearray(aligned)
+        normalized[::3] = block[2:aligned:3]
+        normalized[1::3] = block[1:aligned:3]
+        normalized[2::3] = block[:aligned:3]
+        digest.update(normalized)
+    if tail:
+        raise RenditionFailure("source_integrity_failed")
+    return digest.hexdigest()
+
+
+def _packed_aiff(source: Path, expected: dict, canceled, deadline, *, protocol_version):
     with _readonly(source) as (aiff, info):
         def read_at(offset, length):
             _check(canceled, deadline)
             aiff.seek(offset)
             return aiff.read(length)
         try:
-            layout = read_aiff_layout(info.st_size, read_at)
+            layout = read_aiff_layout(info.st_size, read_at, protocol_version=protocol_version)
         except InvalidAiffLayout:
             raise RenditionFailure("source_integrity_failed") from None
         if any(layout[key] != expected[key] for key in ("sampleRateHz", "sampleCount", "channels", "bitDepth")):
             raise RenditionFailure("source_integrity_failed")
         aiff.seek(layout["pcmOffset"])
+        if protocol_version == "6":
+            actual = _pcm24be_sha256(aiff.read, layout["pcmBytes"], checkpoint=lambda: _check(canceled, deadline))
+            if actual != expected["pcmChecksumSha256"]:
+                raise RenditionFailure("source_integrity_failed")
+            return
         remaining, digest = layout["pcmBytes"], hashlib.sha256()
         while remaining:
             _check(canceled, deadline)
@@ -278,24 +306,25 @@ def encode_rendition(
             max_threads=policy["maxThreads"], poll_interval_seconds=policy["rssSampleIntervalMs"] / 1000,
         )
         expected = identity["source"]
-        compact = identity["protocolVersion"] in ("3", "4")
-        pcm24 = identity["protocolVersion"] in ("2", "3", "4")
-        aiff = identity["protocolVersion"] == "5"
+        version = identity["protocolVersion"]
+        compact = version in ("3", "4")
+        pcm24 = version in ("2", "3", "4", "6")
+        aiff = version in AIFF_PROTOCOL_VERSIONS
         strict_geometry = pcm24 or aiff
         source_format = "aiff" if aiff else "wav"
         depth = 24 if pcm24 else 16
         codec = "pcm_s24le" if pcm24 else "pcm_s16le"
-        source_codec = "pcm_s16be" if aiff else codec
+        source_codec = f"pcm_s{depth}be" if aiff else codec
         sample_fmt = "s32" if pcm24 else "s16"
         source_limit = policy["maxInputFileBytes"]
         decode_limit = policy["maxDecodedFileBytes"]
         original_checksum, size = _checksum(source, source_limit, canceled, deadline)
         if original_checksum != expected["checksumSha256"] or size != expected["sizeBytes"]:
             raise RenditionFailure("source_integrity_failed")
-        if pcm24:
+        if aiff:
+            _packed_aiff(source, expected, canceled, deadline, protocol_version=version)
+        elif pcm24:
             _packed_wave(source,expected,canceled,deadline)
-        elif aiff:
-            _packed_aiff(source,expected,canceled,deadline)
         ffmpeg, ffprobe, environment = _runtime()
         peaks = []
 
