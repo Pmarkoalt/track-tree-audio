@@ -227,7 +227,7 @@ def _schema(value, schema, definitions, depth=0):
 
 def _timeline(value, *, count="sampleCount", duration="durationMs", protocol_version="1"):
     frames, hz = value[count], value["sampleRateHz"]
-    if protocol_version == "6":
+    if protocol_version in AIFF_PROTOCOL_VERSIONS:
         _require(_aiff_frame_bounds(hz, frames, aiff_release_limits(protocol_version)))
     else:
         _require(6000 * hz <= frames * 1000 <= 380000 * hz)

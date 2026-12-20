@@ -98,6 +98,36 @@ def test_aiff_source_refinements_refuse_exact_envelope_violations(change):
         models.validate_model("RenditionSource", source, protocol_version="5")
 
 
+@pytest.mark.parametrize("rate,frames,duration", [
+    (44100, 16_758_000, 380_000),
+    (48000, 16_777_216, 349_525),
+])
+def test_aiff_standalone_output_metadata_uses_the_exact_frame_limit(rate, frames, duration):
+    metadata = vector("completed")["payload"]["output"]["metadata"]
+    metadata.update(sampleRateHz=rate, sampleCount=frames, durationMs=duration)
+    assert models.validate_model("RenditionMetadata", metadata, protocol_version="5") == metadata
+    # One more frame has the same rounded milliseconds. At 48 kHz the
+    # decoded bytes, not duration, are what exceed the manifest's budget.
+    with pytest.raises(models.RenditionProtocolError):
+        models.validate_model("RenditionMetadata", {**metadata, "sampleCount": frames + 1}, protocol_version="5")
+
+
+@pytest.mark.parametrize("rate,frames,duration", [
+    (44100, 16_758_000, 380_000),
+    (48000, 16_777_216, 349_525),
+])
+def test_aiff_timeline_refinement_uses_the_exact_frame_limit(rate, frames, duration):
+    timeline = {
+        "mode": "identity",
+        "sampleRateHz": rate,
+        "sourceSampleCount": frames,
+        "sourceDurationMs": duration,
+    }
+    models._invariants(timeline, "5")
+    with pytest.raises(models.RenditionProtocolError):
+        models._invariants({**timeline, "sourceSampleCount": frames + 1}, "5")
+
+
 def test_aiff_worker_flag_defaults_off(monkeypatch):
     from src.env import Settings
     monkeypatch.delenv("RENDITIONS_AIFF_ENABLED", raising=False)
