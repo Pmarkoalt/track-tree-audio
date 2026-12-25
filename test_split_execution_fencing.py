@@ -293,7 +293,7 @@ def test_recovery_observes_deployed_inference_lease_bytes(execution, monkeypatch
     key = execution.store.job_key(execution.job_id)
     legacy_lease = settings.audio_redis_prefix + "inference-lease:" + execution.job_id
     execution.db.set(legacy_lease, "active-owner")
-    monkeypatch.setattr(execution.db, "scan_iter", lambda *_a, **_k: iter([key]), raising=False)
+    monkeypatch.setattr(execution.db, "scan", lambda **_: (0, [key]), raising=False)
     monkeypatch.setattr(execution.db, "exists", lambda key: key in execution.db.values, raising=False)
     recovered = []
     monkeypatch.setattr(runner.process_audio_split, "apply_async", lambda **kw: recovered.append(kw))

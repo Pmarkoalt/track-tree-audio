@@ -1,6 +1,7 @@
 """Actual Demucs inference, immutable callback payload, and independent delivery retries."""
 
 import hashlib
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,9 @@ from .security import get_webhook_headers, is_media_url_allowed, is_webhook_url_
 from .queues import celery_app
 from .process_runtime import ProcessCanceled, run_supervised
 from . import state
+
+
+_TERMINAL_STATES = ("completed", "failed", "canceled")
 
 
 class JobCanceled(Exception):
@@ -163,7 +167,7 @@ def infer_stems(
 def process_audio_split(self, job_id: str):
     store = state.worker_store("split")
     current = store.load(job_id)
-    if not current or current.get("status") in ("completed", "failed", "canceled"):
+    if not current or current.get("status") in _TERMINAL_STATES:
         return
     if current.get("status") == "callback_pending":
         deliver_callback.apply_async(args=[job_id])
@@ -183,7 +187,7 @@ def process_audio_split(self, job_id: str):
         # The pre-lease read is only a fast path. A recovered/redelivered task
         # may have waited while another execution persisted its terminal result.
         current = store.load(job_id)
-        if not current or current.get("status") in ("completed", "failed", "canceled"):
+        if not current or current.get("status") in _TERMINAL_STATES:
             return
         if current.get("status") == "callback_pending":
             deliver_callback.apply_async(args=[job_id])
@@ -427,12 +431,45 @@ def deliver_callback(self, job_id: str):
             pass
 
 
+# A split state is capped at 256 KiB. Limit each discovery read to 8 MiB
+# of stored values even when Redis returns more keys than SCAN requested.
+_RECOVERY_BATCH = 32
+
+
+def _split_recovery_candidates(db):
+    cursor = 0
+    batch_size = 1
+    while True:
+        cursor, keys = db.scan(
+            cursor=cursor, match=settings.audio_redis_prefix + "job:*", count=100
+        )
+        page = iter(keys)
+        while batch := list(islice(page, batch_size)):
+            # Keep one GET per job on a busy queue. A terminal record suggests
+            # retained history, so batch until we see an all-active group.
+            batch_size = 1
+            if len(batch) == 1:
+                current = json.loads(db.get(batch[0]) or "{}")
+                if current.get("status") in _TERMINAL_STATES:
+                    batch_size = _RECOVERY_BATCH
+                yield current
+                continue
+            for key, raw in zip(batch, db.mget(batch), strict=True):
+                if raw and json.loads(raw).get("status") in _TERMINAL_STATES:
+                    batch_size = _RECOVERY_BATCH
+                    continue
+                # Publication can change the next candidate. Re-read live
+                # state, including nil slots (MGET also hides wrong types).
+                yield json.loads(db.get(key) or "{}")
+        if cursor == 0:
+            return
+
+
 @celery_app.task(name="audio.recover")
 def recover_audio_jobs():
     db = state.client()
     count = 0
-    for key in db.scan_iter(settings.audio_redis_prefix + "job:*", count=100):
-        current = json.loads(db.get(key) or "{}")
+    for current in _split_recovery_candidates(db):
         job_id = current.get("request", {}).get("jobId")
         if not job_id:
             continue
