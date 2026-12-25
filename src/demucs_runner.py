@@ -11,7 +11,10 @@ import threading
 import time
 import wave
 from urllib.parse import urlsplit, urlunsplit
+
 import requests
+from redis.exceptions import NoPermissionError
+
 from .env import settings
 from .models import SplitRequest, WebhookPayload
 from .security import get_webhook_headers, is_media_url_allowed, is_webhook_url_allowed
@@ -439,6 +442,7 @@ _RECOVERY_BATCH = 32
 def _split_recovery_candidates(db):
     cursor = 0
     batch_size = 1
+    can_batch = True
     while True:
         cursor, keys = db.scan(
             cursor=cursor, match=settings.audio_redis_prefix + "job:*", count=100
@@ -450,11 +454,18 @@ def _split_recovery_candidates(db):
             batch_size = 1
             if len(batch) == 1:
                 current = json.loads(db.get(batch[0]) or "{}")
-                if current.get("status") in _TERMINAL_STATES:
+                if can_batch and current.get("status") in _TERMINAL_STATES:
                     batch_size = _RECOVERY_BATCH
                 yield current
                 continue
-            for key, raw in zip(batch, db.mget(batch), strict=True):
+            try:
+                values = db.mget(batch)
+            except NoPermissionError:
+                # An existing worker ACL may allow GET but not MGET. Keep
+                # reading jobs individually and in order for this sweep.
+                can_batch = False
+                values = [None] * len(batch)
+            for key, raw in zip(batch, values, strict=True):
                 if raw and json.loads(raw).get("status") in _TERMINAL_STATES:
                     batch_size = _RECOVERY_BATCH
                     continue

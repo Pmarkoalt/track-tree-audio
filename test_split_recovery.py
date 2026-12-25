@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from redis.exceptions import ResponseError
+from redis.exceptions import NoPermissionError, ResponseError
 
 from src import demucs_runner as runner
 
@@ -115,6 +115,27 @@ def test_busy_pages_revert_to_single_reads_and_batch_history_again(db):
     assert sum(width > 1 for width in db.reads) <= 5
     assert len(db.reads) <= 72
     assert db.reads[-1] > 1
+
+
+def test_batch_without_permission_uses_ordered_single_reads_for_the_sweep(db, monkeypatch):
+    db.pages = [["history", "first", "leased"], ["history2", "last"]]
+    for job, status in [
+        ("history", "completed"), ("first", "callback_pending"), ("leased", "processing"),
+        ("history2", "failed"), ("last", "queued"),
+    ]:
+        db.save(job, status)
+    db.leases.add(db.prefix + "inference-lease:leased")
+    denied = []
+
+    def deny_batch(keys):
+        denied.append(list(keys))
+        raise NoPermissionError("MGET is not permitted for this recovery worker")
+
+    monkeypatch.setattr(db, "mget", deny_batch)
+    assert runner.recover_audio_jobs.run() == {"recovered": 2}
+    assert denied == [[db.prefix + "job:first", db.prefix + "job:leased"]]
+    assert db.reads == [1] * 5
+    assert db.sent == [("callback", ["first"]), ("inference:last", ["last"])]
 
 
 def test_stop_at_dispatch_cap_even_inside_prefetched_page(db):
