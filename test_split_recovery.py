@@ -105,6 +105,58 @@ def test_missing_key_skips_but_wrong_type_still_fails_in_order(db):
     assert db.sent == [("callback", ["before"])]
 
 
+@pytest.mark.parametrize("snapshot", ["{", "[]", b"\xff"])
+def test_unclassifiable_batch_snapshot_is_read_again_after_dispatch(db, monkeypatch, snapshot):
+    db.save("history", "completed")
+    db.save("first", "queued")
+    db.rows["changed"] = snapshot
+    db.pages = [["history", "first", "changed"]]
+
+    def publish(*, args, task_id):
+        db.sent.append((task_id, args))
+        db.save("changed", "callback_pending")
+
+    monkeypatch.setattr(runner.process_audio_split, "apply_async", publish)
+    assert runner.recover_audio_jobs.run() == {"recovered": 2}
+    assert db.reads == [1, 2, 1, 1]
+    assert db.sent == [("inference:first", ["first"]), ("callback", ["changed"])]
+
+
+def test_undecodable_batch_response_reverts_to_fresh_single_reads(db, monkeypatch):
+    db.save("history", "completed")
+    db.save("first", "queued")
+    db.rows["changed"] = b"\xff"
+    db.pages = [["history", "first", "changed"]]
+
+    def publish(*, args, task_id):
+        db.sent.append((task_id, args))
+        del db.rows["changed"]
+
+    def decode_batch(keys):
+        assert len(keys) == 2
+        return [raw.decode() if isinstance(raw, bytes) else raw for raw in original_mget(keys)]
+
+    original_mget = db.mget
+    monkeypatch.setattr(db, "mget", decode_batch)
+    monkeypatch.setattr(runner.process_audio_split, "apply_async", publish)
+    assert runner.recover_audio_jobs.run() == {"recovered": 1}
+    assert db.reads == [1, 2, 1, 1]
+    assert db.sent == [("inference:first", ["first"])]
+
+
+@pytest.mark.parametrize(("raw", "error"), [("{", json.JSONDecodeError), ("[]", AttributeError)])
+def test_invalid_current_value_still_fails_after_reread(db, raw, error):
+    db.save("history", "completed")
+    db.save("first", "callback_pending")
+    db.rows["invalid"] = raw
+    db.pages = [["history", "first", "invalid"]]
+
+    with pytest.raises(error):
+        runner.recover_audio_jobs.run()
+    assert db.reads == [1, 2, 1, 1]
+    assert db.sent == [("callback", ["first"])]
+
+
 def test_busy_pages_revert_to_single_reads_and_batch_history_again(db):
     db.save("active", "processing")
     db.save("terminal", "completed")

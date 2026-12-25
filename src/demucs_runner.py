@@ -465,12 +465,19 @@ def _split_recovery_candidates(db):
                 # reading jobs individually and in order for this sweep.
                 can_batch = False
                 values = [None] * len(batch)
+            except UnicodeDecodeError:
+                # Redis can fail to decode one value before returning the batch.
+                values = [None] * len(batch)
             for key, raw in zip(batch, values, strict=True):
-                if raw and json.loads(raw).get("status") in _TERMINAL_STATES:
+                try:
+                    snapshot = json.loads(raw) if raw else None
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    snapshot = None
+                if isinstance(snapshot, dict) and snapshot.get("status") in _TERMINAL_STATES:
                     batch_size = _RECOVERY_BATCH
                     continue
                 # Publication can change the next candidate. Re-read live
-                # state, including nil slots (MGET also hides wrong types).
+                # state, including unclassifiable snapshots and nil slots.
                 yield json.loads(db.get(key) or "{}")
         if cursor == 0:
             return
