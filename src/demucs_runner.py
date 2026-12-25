@@ -473,7 +473,11 @@ def _split_recovery_candidates(db):
                     snapshot = json.loads(raw) if raw else None
                 except (json.JSONDecodeError, UnicodeDecodeError):
                     snapshot = None
-                if isinstance(snapshot, dict) and snapshot.get("status") in _TERMINAL_STATES:
+                if (
+                    isinstance(snapshot, dict)
+                    and isinstance(snapshot.get("request"), dict)
+                    and snapshot.get("status") in _TERMINAL_STATES
+                ):
                     batch_size = _RECOVERY_BATCH
                     continue
                 # Publication can change the next candidate. Re-read live

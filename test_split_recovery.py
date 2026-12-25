@@ -105,7 +105,7 @@ def test_missing_key_skips_but_wrong_type_still_fails_in_order(db):
     assert db.sent == [("callback", ["before"])]
 
 
-@pytest.mark.parametrize("snapshot", ["{", "[]", b"\xff"])
+@pytest.mark.parametrize("snapshot", ["{", "[]", b"\xff", '{"status":"completed","request":null}'])
 def test_unclassifiable_batch_snapshot_is_read_again_after_dispatch(db, monkeypatch, snapshot):
     db.save("history", "completed")
     db.save("first", "queued")
@@ -144,7 +144,10 @@ def test_undecodable_batch_response_reverts_to_fresh_single_reads(db, monkeypatc
     assert db.sent == [("inference:first", ["first"])]
 
 
-@pytest.mark.parametrize(("raw", "error"), [("{", json.JSONDecodeError), ("[]", AttributeError)])
+@pytest.mark.parametrize(("raw", "error"), [
+    ("{", json.JSONDecodeError), ("[]", AttributeError),
+    ('{"status":"completed","request":null}', AttributeError),
+])
 def test_invalid_current_value_still_fails_after_reread(db, raw, error):
     db.save("history", "completed")
     db.save("first", "callback_pending")
