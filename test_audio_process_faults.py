@@ -88,9 +88,36 @@ def _kill_exact_group(pid):
             raise
 
 
+def _owned_pids(ready, descendant):
+    """Read both reports once complete; a file can exist before its bytes do."""
+    try:
+        return {**json.loads(ready.read_text()), "descendant": int(descendant.read_text())}
+    except (FileNotFoundError, ValueError):
+        return None
+
+
 def _owner(tmp_path):
-    ready = tmp_path / "owner-ready.json"
-    descendant = tmp_path / "descendant.pid"
+    """Start a supervising owner with a live media group.
+
+    The supervisor stops a job when one memory sample takes over 0.1 seconds, which a
+    busy runner can cause before the fault under test. Only that stated reason starts
+    a fresh owner. Any other early exit fails here with its own message.
+    """
+    for attempt in range(3):
+        directory = tmp_path / f"owner-{attempt}"
+        directory.mkdir(mode=0o700)
+        log = tmp_path / f"owner-{attempt}.log"
+        owner, pids = _start_owner(directory, log)
+        if pids is not None:
+            return owner, pids
+        reason = log.read_text()
+        assert reason.rstrip().endswith("ProcessLimit: Managed memory sampling is unavailable"), reason
+    raise AssertionError("Memory sampling was unavailable for three owners in a row")
+
+
+def _start_owner(directory, log):
+    ready = directory / "owner-ready.json"
+    descendant = directory / "descendant.pid"
     child_code = (
         "import subprocess,sys,time; from pathlib import Path; "
         "child=subprocess.Popen([sys.executable,'-c','import time;time.sleep(30)']); "
@@ -102,33 +129,40 @@ def _owner(tmp_path):
         "run_managed([sys.executable,'-c',"
         + repr(child_code)
         + "],directory=Path("
-        + repr(str(tmp_path))
+        + repr(str(directory))
         + "),environment={},deadline=time.monotonic()+10,canceled=threading.Event(),"
         "limits=ProcessLimits(poll_interval_seconds=0.025),"
         "on_started=lambda p:Path("
         + repr(str(ready))
         + ").write_text(json.dumps({'process':p.process_pid,'guardian':p.guardian_pid})))"
     )
-    owner = subprocess.Popen(
-        [sys.executable, "-c", script],
-        cwd=Path(__file__).parent,
-        env={"PYTHONPATH": str(Path(__file__).parent), "PATH": os.defpath},
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    with log.open("wb") as errors:
+        owner = subprocess.Popen(
+            [sys.executable, "-c", script],
+            cwd=Path(__file__).parent,
+            env={"PYTHONPATH": str(Path(__file__).parent), "PATH": os.defpath},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=errors,
+            start_new_session=True,
+        )
+    pids = None
     try:
-        _until(lambda: ready.exists() and descendant.exists())
-        pids = json.loads(ready.read_text())
-        pids["descendant"] = int(descendant.read_text())
-        assert all(_live(pid) for pid in pids.values())
-        return owner, pids
+        _until(lambda: owner.poll() is not None or _owned_pids(ready, descendant))
+        pids = _owned_pids(ready, descendant)
+        if pids is not None and all(_live(pid) for pid in pids.values()):
+            return owner, pids
+        # The supervisor retires the whole group itself before it exits with a reason.
+        assert owner.wait(timeout=3) != 0
+        if pids is not None:
+            _until(lambda: all(not _live(pid) for pid in pids.values()))
+        return owner, None
     except BaseException:
         owner.kill()
         owner.wait(timeout=3)
-        if ready.exists():
+        if pids is None and ready.exists():
             pids = json.loads(ready.read_text())
+        if pids is not None:
             _kill_exact_group(pids["process"])
             try:
                 os.kill(pids["guardian"], signal.SIGKILL)
