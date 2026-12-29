@@ -23,7 +23,7 @@ from .security import verify_hmac_signature
 
 
 PROTOCOL_PATH = Path(__file__).with_name("contracts") / "mastering-audition-dispatch.schema.json"
-PROTOCOL_SHA256 = "a00bdf167a978ed3ac06fb84b09e5d059deb25482217722765baefb848658931"
+PROTOCOL_SHA256 = "a60112cfde542c36c2c97ca9a0c26ee0fb8bea87645898a4fcb5151a240e5aee"
 _RETENTION_SECONDS = 180
 _CALLBACK_DELAYS = (1, 2, 4)
 
@@ -197,7 +197,7 @@ def execute_mastering(job_id, runtime):
                             claim, context)
             expected = claim["render"]["source"]
             downloaded = runtime.download(source["url"], directory / "source.wav", context=context,
-                                          max_bytes=expected["sizeBytes"])
+                                          max_bytes=expected["sizeBytes"], expected_etag=source["headers"]["If-Match"])
             if (downloaded.size_bytes != expected["sizeBytes"]
                 or downloaded.checksum_sha256 != expected["checksumSha256"]):
                 raise MasteringDispatchError(409)

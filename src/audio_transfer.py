@@ -12,6 +12,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 import tempfile
@@ -265,12 +266,17 @@ def _execute(spec: dict, *, root: Path, context: TransferContext, deadline: floa
 
 
 @_safe_errors
-def download_media(url: str, destination: Path, *, context: TransferContext, max_bytes: int = MAX_MEDIA_BYTES) -> TransferResult:
+def download_media(url: str, destination: Path, *, context: TransferContext, max_bytes: int = MAX_MEDIA_BYTES, expected_etag: str | None = None) -> TransferResult:
     if context.studio_media_role not in (None, "source"):
         raise TransferError("invalid_allocation")
     maximum = _limit(max_bytes, STUDIO_SOURCE_BYTES if context.studio_media_role == "source" else MAX_MEDIA_BYTES)
     root, deadline = _context(context, MEDIA_SECONDS)
     _allowed(url, is_media_url_allowed)
+    headers = {"Accept-Encoding": "identity"}
+    if expected_etag is not None:
+        if not isinstance(expected_etag, str) or not re.fullmatch(r'"[\x21\x23-\x7e\x80-\xff]+"', expected_etag):
+            raise TransferError("invalid_allocation")
+        headers["If-Match"] = expected_etag
     target = _private_path(destination, root, existing=False, root_alias=context.work_directory)
     if context.studio_media_role == "source" and target != root / "source.wav":
         raise TransferError("invalid_allocation")
@@ -280,7 +286,7 @@ def download_media(url: str, destination: Path, *, context: TransferContext, max
         os.close(descriptor)
         identity = _identity(target)
         result = _execute({"operation": "studio_download" if context.studio_media_role == "source" else "download", "url": url, "path": str(target),
-                           "fileIdentity": identity, "headers": {"Accept-Encoding": "identity"},
+                           "fileIdentity": identity, "headers": headers,
                            "maxBytes": maximum, "deadline": deadline},
                           root=root, context=context, deadline=deadline)
         if _identity(target) != identity or target.stat().st_size != result.size_bytes or not result.size_bytes:

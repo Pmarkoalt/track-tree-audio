@@ -236,12 +236,26 @@
               "enum": [
                 "GET"
               ]
+            },
+            "headers": {
+              "type": "object",
+              "properties": {
+                "If-Match": {
+                  "type": "string",
+                  "pattern": "^\"[\\x21\\x23-\\x7e\\x80-\\xff]+\"$"
+                }
+              },
+              "required": [
+                "If-Match"
+              ],
+              "additionalProperties": false
             }
           },
           "required": [
             "url",
             "expiresAt",
-            "method"
+            "method",
+            "headers"
           ],
           "additionalProperties": false
         }

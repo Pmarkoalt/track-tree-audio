@@ -79,7 +79,7 @@ def witness(tmp_path, monkeypatch):
                 assert data["kind"] == "mastering-audition-source-request-v1"
                 reply |= {"kind": "mastering-audition-source-grant-v1",
                           "grant": {"method": "GET", "url": "https://media.example.test/source",
-                                    "expiresAt": claim["deadlineAt"]}}
+                                    "expiresAt": claim["deadlineAt"], "headers": {"If-Match": '"original"'}}}
             case "output":
                 if actions.get("revoked"):
                     return TransferResult(409)
@@ -96,8 +96,8 @@ def witness(tmp_path, monkeypatch):
                 pytest.fail("Unexpected mastering control path")
         return TransferResult(200, json.dumps(reply).encode())
 
-    def download(url, target, *, context, max_bytes):
-        assert url == "https://media.example.test/source" and max_bytes == len(original)
+    def download(url, target, *, context, max_bytes, expected_etag):
+        assert url == "https://media.example.test/source" and max_bytes == len(original) and expected_etag == '"original"'
         actions["download"] += 1
         target.write_bytes(original)
         return TransferResult(200, size_bytes=len(original), checksum_sha256=source["checksumSha256"])
