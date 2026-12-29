@@ -113,6 +113,70 @@ def test_preserves_original_geometry_and_returns_exact_final_bytes(setup, monkey
     assert not (scratch / "readback.log").exists()
 
 
+def test_native_children_read_owned_snapshots_even_if_caller_paths_are_replaced(setup, monkeypatch):
+    scratch, original_engine, _ = setup
+    original_source = scratch / "source.wav"
+    source_bytes, engine_bytes = original_source.read_bytes(), original_engine.read_bytes()
+    calls = _steps(monkeypatch)
+    fake_runner = audition.run_managed
+
+    def replace_caller_files(command, **options):
+        directory = options["directory"]
+        assert directory.parent == scratch and directory != scratch
+        snapshot_engine = Path(command[0])
+        snapshot_source = directory / "source.wav"
+        assert snapshot_engine.read_bytes() == engine_bytes
+        assert snapshot_source.read_bytes() == source_bytes
+        assert snapshot_engine.stat().st_mode & 0o777 == 0o500
+        assert snapshot_source.stat().st_mode & 0o777 == 0o400
+        if not calls:
+            original_engine.chmod(0o700)
+            original_engine.write_bytes(b"replacement executable")
+            original_source.write_bytes(_wav(32, fill=3))
+        if len(calls) == 2:
+            original_source.write_bytes(source_bytes)
+        return fake_runner(command, **options)
+
+    monkeypatch.setattr(audition, "run_managed", replace_caller_files)
+    assert _render(setup)["sourceChecksumSha256"] == sha256(source_bytes).hexdigest()
+    assert sorted(entry.name for entry in scratch.iterdir()) == ["audition.wav", "source.wav"]
+
+
+def test_cancellation_during_result_validation_retains_no_output(setup, monkeypatch):
+    scratch, _, _ = setup
+    canceled = Event()
+    _steps(monkeypatch)
+    validate = audition._schema
+
+    def stop_on_result(value, *args):
+        result = validate(value, *args)
+        if result["kind"] == "mastering-audition-render-result-v1":
+            canceled.set()
+        return result
+
+    monkeypatch.setattr(audition, "_schema", stop_on_result)
+    with pytest.raises(ProcessCanceled):
+        _render(setup, canceled)
+    assert sorted(entry.name for entry in scratch.iterdir()) == ["source.wav"]
+
+
+def test_removes_the_candidate_if_private_cleanup_fails_after_linking(setup, monkeypatch):
+    scratch, _, _ = setup
+    _steps(monkeypatch)
+    original_directory = audition.TemporaryDirectory
+
+    class FailingCleanup(original_directory):
+        def __exit__(self, *errors):
+            super().__exit__(*errors)
+            assert (scratch / "audition.wav").is_file()
+            raise OSError("controlled cleanup failure")
+
+    monkeypatch.setattr(audition, "TemporaryDirectory", FailingCleanup)
+    with pytest.raises(OSError, match="controlled cleanup failure"):
+        _render(setup)
+    assert sorted(entry.name for entry in scratch.iterdir()) == ["source.wav"]
+
+
 @pytest.mark.parametrize("fault", ["silence", "shape", "peak", "cancel"])
 def test_does_not_retain_rejected_or_canceled_outputs(setup, monkeypatch, fault):
     scratch, _, _ = setup

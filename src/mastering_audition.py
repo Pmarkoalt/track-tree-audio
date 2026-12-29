@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import stat
 import struct
+from tempfile import TemporaryDirectory
 from threading import Event
 import time
 
@@ -110,6 +111,12 @@ def _readback(report):
     return float(loudness[1]), float(peak[1])
 
 
+def _seal_file(path, data, mode):
+    with path.open("xb") as stream:
+        stream.write(data)
+    path.chmod(mode)
+
+
 def render_mastering_audition(request, directory, engine, *, deadline: float, canceled: Event):
     """Render source.wav to a new audition.wav in the caller's private allocation."""
     contract = json.loads(_read_pinned(PROTOCOL_PATH, PROTOCOL_SHA256))
@@ -126,36 +133,74 @@ def render_mastering_audition(request, directory, engine, *, deadline: float, ca
     _require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077,
              "Mastering scratch must be private")
     directory = directory.resolve(strict=True)
-    source_path, destination = directory / "source.wav", directory / "audition.wav"
-    report = directory / "readback.log"
+    caller_source, destination = directory / "source.wav", directory / "audition.wav"
     _require({path.name for path in directory.iterdir()} == {"source.wav"},
              "Unexpected contents in mastering scratch")
     _require(engine.parent.resolve(strict=True) != directory and os.access(engine, os.X_OK),
              "Mastering engine must use a separate trusted allocation")
 
-    def verify_engine():
-        data = _read_owned(engine, 64 * 1024 * 1024)
-        _require(sha256(data).hexdigest() == profile["nativeEngineSha256"], "Unexpected mastering engine bytes")
-
     expected = request["source"]
     rate = expected["sampleRateHz"]
-    original = _read_owned(source_path, limits["maxSourceBytes"])
+    original = _read_owned(caller_source, limits["maxSourceBytes"])
     _require(len(original) == expected["sizeBytes"] and sha256(original).hexdigest() == expected["checksumSha256"],
              "Mastering original bytes changed")
     frames, _ = _wave(original, rate, expected["bitDepth"], limits)
     _require(rounded_duration_ms(frames, rate) == expected["durationMs"], "Mastering original duration changed")
-    del original
-
+    executable = _read_owned(engine, 64 * 1024 * 1024)
+    _require(sha256(executable).hexdigest() == profile["nativeEngineSha256"], "Unexpected mastering engine bytes")
     process_limits = ProcessLimits(
-        max_file_bytes=max(limits["maxSourceBytes"], limits["maxOutputBytes"]),
-        max_scratch_bytes=limits["maxSourceBytes"] + limits["maxOutputBytes"] + 65_536,
+        max_file_bytes=max(limits["maxSourceBytes"], limits["maxOutputBytes"], len(executable)),
+        max_scratch_bytes=limits["maxSourceBytes"] + limits["maxOutputBytes"] + len(executable) + 65_536,
         max_rss_bytes=256 * 1024 * 1024,
         max_capture_bytes=16_384,
     )
+    published = None
+    succeeded = False
+    try:
+        # The child only receives private, read-only files created from the
+        # verified bytes. It never reopens a caller-provided pathname.
+        with TemporaryDirectory(prefix=".mastering-", dir=directory) as allocated:
+            private = Path(allocated)
+            pinned_engine, source_path = private / "ffmpeg", private / "source.wav"
+            _seal_file(pinned_engine, executable, 0o500)
+            _seal_file(source_path, original, 0o400)
+            del executable, original
+            rendered_path = private / "audition.wav"
+            result = _render_snapshot(
+                request, contract, result_schema, frames, pinned_engine, source_path, rendered_path,
+                process_limits, canceled, deadline,
+            )
+            _require(sha256(_read_owned(caller_source, limits["maxSourceBytes"])).hexdigest() == expected["checksumSha256"],
+                     "Mastering original changed during render")
+            _checkpoint(canceled, deadline)
+            rendered_path.chmod(0o400)
+            identity = rendered_path.stat()
+            os.link(rendered_path, destination, follow_symlinks=False)
+            published = (identity.st_dev, identity.st_ino)
+        # Cleanup and schema verification both precede commitment of the result.
+        _checkpoint(canceled, deadline)
+        succeeded = True
+        return result
+    finally:
+        if published is not None and not succeeded:
+            try:
+                identity = destination.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                if (identity.st_dev, identity.st_ino) == published:
+                    destination.unlink()
+
+
+def _render_snapshot(request, contract, result_schema, frames, engine, source_path, destination,
+                     process_limits, canceled, deadline):
+    profile, limits = contract["x-mastering-profile"], contract["x-mastering-limits"]
+    rate = request["source"]["sampleRateHz"]
+    directory = source_path.parent
+    report = directory / "readback.log"
 
     def run(path, options, *, capture=False, readback=False):
         _checkpoint(canceled, deadline)
-        verify_engine()
         environment = {"PATH": os.defpath, "LC_ALL": "C"}
         if readback:
             environment["FFREPORT"] = "file=readback.log:level=32"
@@ -175,41 +220,29 @@ def render_mastering_audition(request, directory, engine, *, deadline: float, ca
         f"loudnorm=I={profile['integratedLufs']}:TP={profile['truePeakDbtp']}:LRA={profile['loudnessRangeLu']}"
         ":print_format=json:stats_file=-"
     )
-    succeeded = False
-    try:
-        measured = json.loads(run(source_path, ["-af", filter_spec, "-f", "null", "-"], capture=True))
-        parameters = {key: float(measured[metric]) for key, metric in _MEASURED_OPTIONS.items()}
-        _require(all(math.isfinite(value) for value in parameters.values()), "Mastering original has no usable signal")
-        measured_options = ":".join(f"{key}={value}" for key, value in parameters.items())
-        rendered = json.loads(run(source_path, [
-            "-af", f"{filter_spec}:{measured_options}:linear=true",
-            "-ar", str(rate), "-c:a", "pcm_s24le", "-map_metadata", "-1", "-f", "wav", str(destination),
-        ], capture=True))
-        output = _read_owned(destination, limits["maxOutputBytes"])
-        count, pcm_sha = _wave(output, rate, profile["outputBitDepth"], limits)
-        _require(count == frames, "Mastering render changed the original frame count")
-        run(destination, ["-af", "ebur128=peak=true:framelog=verbose", "-f", "null", "-"], readback=True)
-        loudness, peak = _readback(_read_owned(report, 65_536))
-        _require(_read_owned(destination, limits["maxOutputBytes"]) == output, "Mastering output changed during readback")
-        _require(sha256(_read_owned(source_path, limits["maxSourceBytes"])).hexdigest() == expected["checksumSha256"],
-                 "Mastering original changed during render")
-        _checkpoint(canceled, deadline)
-        result = {
-            **{key: request[key] for key in ("id", "versionId", "profileRevision", "sourceVersionRevision")},
-            "kind": "mastering-audition-render-result-v1",
-            "sourceChecksumSha256": expected["checksumSha256"],
-            "mode": rendered["normalization_type"],
-            "output": {
-                "checksumSha256": sha256(output).hexdigest(), "pcmChecksumSha256": pcm_sha,
-                "sizeBytes": len(output), "sampleCount": count, "sampleRateHz": rate,
-                "bitDepth": profile["outputBitDepth"], "mimeType": profile["outputMimeType"], "channels": 2,
-                "integratedLufs": loudness, "truePeakDbtp": peak,
-            },
-        }
-        result = _schema(result, result_schema, contract.get("$defs", {}))
-        succeeded = True
-        return result
-    finally:
-        report.unlink(missing_ok=True)
-        if not succeeded:
-            destination.unlink(missing_ok=True)
+    measured = json.loads(run(source_path, ["-af", filter_spec, "-f", "null", "-"], capture=True))
+    parameters = {key: float(measured[metric]) for key, metric in _MEASURED_OPTIONS.items()}
+    _require(all(math.isfinite(value) for value in parameters.values()), "Mastering original has no usable signal")
+    measured_options = ":".join(f"{key}={value}" for key, value in parameters.items())
+    rendered = json.loads(run(source_path, [
+        "-af", f"{filter_spec}:{measured_options}:linear=true",
+        "-ar", str(rate), "-c:a", "pcm_s24le", "-map_metadata", "-1", "-f", "wav", str(destination),
+    ], capture=True))
+    output = _read_owned(destination, limits["maxOutputBytes"])
+    count, pcm_sha = _wave(output, rate, profile["outputBitDepth"], limits)
+    _require(count == frames, "Mastering render changed the original frame count")
+    run(destination, ["-af", "ebur128=peak=true:framelog=verbose", "-f", "null", "-"], readback=True)
+    loudness, peak = _readback(_read_owned(report, 65_536))
+    _require(_read_owned(destination, limits["maxOutputBytes"]) == output, "Mastering output changed during readback")
+    return _schema({
+        **{key: request[key] for key in ("id", "versionId", "profileRevision", "sourceVersionRevision")},
+        "kind": "mastering-audition-render-result-v1",
+        "sourceChecksumSha256": request["source"]["checksumSha256"],
+        "mode": rendered["normalization_type"],
+        "output": {
+            "checksumSha256": sha256(output).hexdigest(), "pcmChecksumSha256": pcm_sha,
+            "sizeBytes": len(output), "sampleCount": count, "sampleRateHz": rate,
+            "bitDepth": profile["outputBitDepth"], "mimeType": profile["outputMimeType"], "channels": 2,
+            "integratedLufs": loudness, "truePeakDbtp": peak,
+        },
+    }, result_schema, contract.get("$defs", {}))
