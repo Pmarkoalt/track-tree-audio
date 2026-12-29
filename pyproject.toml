@@ -27,6 +27,12 @@ gpu = [
 
 cpu = ["torch==2.14.1", "torchaudio==2.11.0", "demucs==4.0.1", "numpy==1.26.4", "soundfile==0.13.1", "torchcodec==0.17.0"]
 
+semantic = [
+    "numpy==2.4.6",
+    "onnxruntime==1.32.0",
+    "tokenizers==1.0.1",
+]
+
 [dependency-groups]
 dev = ["pytest==8.4.1", "pytest-asyncio==1.1.0"]
 
@@ -36,7 +42,7 @@ default = true
 
 [tool.uv]
 package = false
-conflicts = [[{extra = "cpu"}, {extra = "gpu"}]]
+conflicts = [[{extra = "cpu"}, {extra = "gpu"}, {extra = "semantic"}]]
 
 [tool.pytest.ini_options]
 testpaths = ["."]
