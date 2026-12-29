@@ -6,7 +6,7 @@ from .env import settings
 celery_app = Celery(
     "track_tree_audio",
     broker=settings.redis_url,
-    include=["src.demucs_runner", "src.rendition_service"],
+    include=["src.demucs_runner", "src.rendition_service", "src.mastering_service"],
 )
 celery_app.conf.update(
     task_serializer="json",
@@ -44,6 +44,8 @@ celery_app.conf.update(
         "rendition.execute": {"queue": settings.audio_redis_prefix + "rendition-execution"},
         "rendition.callback": {"queue": settings.audio_redis_prefix + "rendition-callbacks"},
         "rendition.recover": {"queue": settings.audio_redis_prefix + "rendition-callbacks"},
+        "mastering.execute": {"queue": settings.audio_redis_prefix + "rendition-execution"},
+        "mastering.callback": {"queue": settings.audio_redis_prefix + "rendition-callbacks"},
     },
     beat_schedule={
         "recover-persisted-jobs": {"task": "audio.recover", "schedule": 30.0},

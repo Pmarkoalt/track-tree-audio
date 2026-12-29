@@ -298,7 +298,7 @@ def download_media(url: str, destination: Path, *, context: TransferContext, max
 
 
 @_safe_errors
-def upload_media(url: str, source: Path, *, content_type: str, context: TransferContext, max_bytes: int = MAX_MEDIA_BYTES, expected_checksum_sha256: str | None = None) -> TransferResult:
+def upload_media(url: str, source: Path, *, content_type: str, context: TransferContext, max_bytes: int = MAX_MEDIA_BYTES, expected_checksum_sha256: str | None = None, conditional_headers: dict[str, str] | None = None) -> TransferResult:
     if context.studio_media_role not in (None, "output"):
         raise TransferError("invalid_allocation")
     maximum = _limit(max_bytes, STUDIO_OUTPUT_BYTES if context.studio_media_role == "output" else MAX_MEDIA_BYTES)
@@ -307,15 +307,34 @@ def upload_media(url: str, source: Path, *, content_type: str, context: Transfer
     path = _private_path(source, root, existing=True, root_alias=context.work_directory)
     if not isinstance(content_type, str) or not 1 <= len(content_type) <= 128 or any(ord(char) < 33 or ord(char) > 126 for char in content_type):
         raise TransferError("invalid_allocation")
-    if not 0 < path.stat().st_size <= maximum:
+    size = path.stat().st_size
+    if not 0 < size <= maximum:
         raise TransferError("input_limit")
     if expected_checksum_sha256 is not None and (
         not isinstance(expected_checksum_sha256, str) or len(expected_checksum_sha256) != 64
         or any(char not in "0123456789abcdef" for char in expected_checksum_sha256)
     ):
         raise TransferError("invalid_allocation")
+    headers = {"Content-Type": content_type, "Accept-Encoding": "identity"}
+    if conditional_headers is not None:
+        from base64 import b64encode
+        from uuid import UUID
+
+        expected_names = {"Content-Type", "Content-Length", "If-None-Match", "x-amz-checksum-sha256",
+                          "x-amz-meta-mastering-audition-nonce", "x-amz-meta-mastering-audition-sha256"}
+        if (set(conditional_headers) != expected_names or expected_checksum_sha256 is None
+            or conditional_headers["Content-Type"] != content_type
+            or conditional_headers["Content-Length"] != str(size)
+            or conditional_headers["If-None-Match"] != "*"
+            or conditional_headers["x-amz-meta-mastering-audition-sha256"] != expected_checksum_sha256
+            or conditional_headers["x-amz-checksum-sha256"] != b64encode(bytes.fromhex(expected_checksum_sha256)).decode("ascii")):
+            raise TransferError("invalid_allocation")
+        nonce = conditional_headers["x-amz-meta-mastering-audition-nonce"]
+        if str(UUID(nonce)) != nonce:
+            raise TransferError("invalid_allocation")
+        headers.update(conditional_headers)
     spec = {"operation": "upload", "url": url, "path": str(path),
-            "fileIdentity": _identity(path), "headers": {"Content-Type": content_type, "Accept-Encoding": "identity"},
+            "fileIdentity": _identity(path), "headers": headers,
             "maxBytes": maximum, "deadline": deadline}
     if expected_checksum_sha256 is not None:
         spec["expectedChecksumSha256"] = expected_checksum_sha256

@@ -84,15 +84,15 @@ class WorkerStateStore:
     registration code, never an HTTP field. Legacy split key bytes are retained.
     """
 
-    def __init__(self, kind: Literal["split", "rendition"]):
-        if kind not in ("split", "rendition"):
+    def __init__(self, kind: Literal["split", "rendition", "mastering"]):
+        if kind not in ("split", "rendition", "mastering"):
             raise ValueError("Unknown worker state kind")
         self.kind = kind
 
     @property
     def prefix(self) -> str:
         return settings.audio_redis_prefix + (
-            "" if self.kind == "split" else "rendition:"
+            "" if self.kind == "split" else self.kind + ":"
         )
 
     def job_key(self, job_id: str) -> str:
@@ -222,5 +222,5 @@ class WorkerStateStore:
         return desired
 
 
-def worker_store(kind: Literal["split", "rendition"]) -> WorkerStateStore:
+def worker_store(kind: Literal["split", "rendition", "mastering"]) -> WorkerStateStore:
     return WorkerStateStore(kind)

@@ -30,6 +30,10 @@ class Settings(BaseSettings):
     renditions_aiff_pcm24_enabled: bool = False
     rendition_api_base_url: str = ""
     rendition_work_root: str = ""
+    mastering_dispatch_enabled: bool = False
+    mastering_api_base_url: str = ""
+    mastering_work_root: str = ""
+    mastering_engine_path: str = ""
 
 
 settings = Settings()

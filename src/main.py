@@ -5,6 +5,7 @@ import json
 from uuid import uuid4
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 from .env import settings
 from .models import SplitRequest, SplitResponse, HealthResponse
 from .security import (
@@ -200,3 +201,24 @@ async def submit_rendition(request: Request):
 async def cancel_rendition_execution(job_id: str, request: Request):
     # Cancellation/cleanup remains available when optional admissions are off.
     return await _rendition_request(request, job_id)
+
+
+@app.post("/mastering-auditions", status_code=202)
+async def submit_mastering_audition(request: Request):
+    if not settings.mastering_dispatch_enabled:
+        raise HTTPException(404, "Mastering dispatch is unavailable")
+    from .mastering_service import accept_mastering, MasteringDispatchError, mastering_runtime
+
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > 65536:
+            raise HTTPException(413, "Mastering dispatch is too large")
+        raw.extend(chunk)
+    try:
+        return await run_in_threadpool(
+            accept_mastering,
+            bytes(raw), request.headers.get("X-Signature", ""), request.headers.get("X-Timestamp", ""),
+            mastering_runtime(),
+        )
+    except MasteringDispatchError as error:
+        raise HTTPException(error.status, str(error)) from None
